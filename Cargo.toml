@@ -1,6 +1,6 @@
 [package]
 name = "symphh-engine"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "The engine of sympHH: music sources, the library, lyrics and the sound, with no window"
 license = "GPL-3.0-only"

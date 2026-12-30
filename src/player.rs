@@ -8,7 +8,8 @@
 //! Two decks let one track fade out while the next fades in. The device
 //! stream lives on its own thread (it is not `Send` on every platform); the
 //! deck handles are used from the UI thread. That thread can open the output
-//! again and move the decks over to it, for a phone that lost its headphones.
+//! again and move the decks over to it, for a phone that lost its headphones,
+//! and close it meanwhile, for one that is paused.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -808,9 +809,13 @@ struct Opened<S> {
     output: Output,
 }
 
-/// Where the answer to a request to open the output again goes: the new
-/// output, and its `Reports::lost`.
-type Reopened = Sender<Result<(Output, Arc<AtomicBool>)>>;
+/// What the thread that holds the output is asked to do.
+enum Ask {
+    /// Open it again. The answer is the new output, and its `Reports::lost`.
+    Reopen(Sender<Result<(Output, Arc<AtomicBool>)>>),
+    /// Close it, and leave it closed.
+    Close(Sender<Result<()>>),
+}
 
 /// How long a closed output may take to give the decks' sounds back.
 const GIVE_BACK: Duration = Duration::from_secs(1);
@@ -829,8 +834,18 @@ struct Mark {
     read: Duration,
 }
 
-/// Keep the output open for the life of the app, opening it again when asked.
-/// The new one is opened before the old one is closed: where that fails, the
+/// Take back the decks' sounds from an output that has been closed. False when
+/// it kept one: those that did come back wait here for the next try.
+fn take_back(sounds: &mut [Option<Sound>; 2], returned: &Receiver<(usize, Sound)>) -> bool {
+    while sounds.iter().any(Option::is_none) {
+        let Ok((deck, sound)) = returned.recv_timeout(GIVE_BACK) else { return false };
+        sounds[deck] = Some(sound);
+    }
+    true
+}
+
+/// Hold the output for the life of the app, closing it and opening it again
+/// when asked. When it is opened again, the new one is opened before the old one is closed: where that fails, the
 /// old one is still there, with the decks on it. With nothing lost, a device
 /// that takes one output at a time (ALSA without mixing) is still held by the
 /// old one, and the new one may be opened on another device.
@@ -838,13 +853,26 @@ fn keep_output<S>(
     mut open: impl FnMut(Reports) -> Result<Opened<S>, DeviceSinkError>,
     stream: S,
     mut reports: Reports,
-    requests: Receiver<Reopened>,
+    requests: Receiver<Ask>,
     back: Sender<(usize, Sound)>,
     returned: Receiver<(usize, Sound)>,
 ) {
     let mut stream = Some(stream);
     let mut sounds: [Option<Sound>; 2] = [None, None];
-    for answer in requests {
+    for ask in requests {
+        let answer = match ask {
+            Ask::Reopen(answer) => answer,
+            Ask::Close(answer) => {
+                drop(stream.take());
+                // Said first: from here on nothing reads the decks.
+                reports.lost.store(true, Ordering::Relaxed);
+                let _ = answer.send(match take_back(&mut sounds, &returned) {
+                    true => Ok(()),
+                    false => Err(anyhow!("The audio output did not close")),
+                });
+                continue;
+            }
+        };
         let fresh = Reports { moved: reports.moved.clone(), lost: Arc::default() };
         let opened = match open(fresh.clone()) {
             Ok(opened) => opened,
@@ -854,12 +882,7 @@ fn keep_output<S>(
             }
         };
         drop(stream.take());
-        while sounds.iter().any(Option::is_none) {
-            let Ok((deck, sound)) = returned.recv_timeout(GIVE_BACK) else { break };
-            sounds[deck] = Some(sound);
-        }
-        if sounds.iter().any(Option::is_none) {
-            // Those that did come back wait here for the next try.
+        if !take_back(&mut sounds, &returned) {
             reports.lost.store(true, Ordering::Relaxed);
             let _ = answer.send(Err(anyhow!("The old audio output did not close")));
             continue;
@@ -920,8 +943,8 @@ pub struct Player {
     moved: Arc<AtomicBool>,
     /// Set when the device of the present output is gone.
     lost: RefCell<Arc<AtomicBool>>,
-    /// Asks the audio thread to open the output again.
-    reopen: Sender<Reopened>,
+    /// Asks the audio thread to open the output again, or to close it.
+    asks: Sender<Ask>,
 }
 
 impl Player {
@@ -939,7 +962,7 @@ impl Player {
         mut open: impl FnMut(Reports) -> Result<Opened<S>, DeviceSinkError> + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = channel();
-        let (reopen, requests) = channel::<Reopened>();
+        let (asks, requests) = channel();
         let reports = Reports::default();
         let Reports { moved, lost } = reports.clone();
         std::thread::Builder::new().name("audio-output".into()).spawn(move || {
@@ -960,14 +983,15 @@ impl Player {
             }
         })?;
         let ([first, second], output) = rx.recv().context("audio thread stopped before it started")??;
-        Ok(Self { moved, lost: RefCell::new(lost), reopen, ..Self::with_decks(first, second, output) })
+        Ok(Self { moved, lost: RefCell::new(lost), asks, ..Self::with_decks(first, second, output) })
     }
 
     /// Whether the device sound went to is gone, headphones pulled out for
-    /// one: nothing is heard or moves on until `reopen_output` succeeds. Until
-    /// then `play` and `seek` may wait for ever on the output that stopped, so
-    /// ask this before calling them. A system that moves the sound to another
-    /// device by itself has not lost it.
+    /// one, or the output was closed by `close_output`: nothing is heard or
+    /// moves on until `reopen_output` succeeds. Until then `play` and `seek`
+    /// may wait for ever on the output that stopped, so ask this before
+    /// calling them. A system that moves the sound to another device by itself
+    /// has not lost it.
     pub fn output_lost(&self) -> bool {
         self.lost.borrow().load(Ordering::Relaxed)
     }
@@ -982,11 +1006,24 @@ impl Player {
     /// lost. Either way this can be called again, and nothing loaded is gone.
     pub fn reopen_output(&self) -> Result<()> {
         let (answer, answered) = channel();
-        self.reopen.send(answer).map_err(|_| anyhow!("The audio thread has stopped"))?;
+        self.asks.send(Ask::Reopen(answer)).map_err(|_| anyhow!("The audio thread has stopped"))?;
         let (output, lost) = answered.recv().context("the audio thread stopped")??;
         self.output.replace(output);
         self.lost.replace(lost);
         Ok(())
+    }
+
+    /// Close the output until `reopen_output`, with all that is loaded kept as
+    /// it is. For a pause on a phone: an open output is fed silence, which
+    /// costs battery, and which iOS takes for playing, so that the lock screen
+    /// goes on offering to pause. Until it is open again the output counts as
+    /// lost, and what `output_lost` says of `play` and `seek` holds.
+    ///
+    /// Pause first, or the song stands still while the player says it plays.
+    pub fn close_output(&self) -> Result<()> {
+        let (answer, answered) = channel();
+        self.asks.send(Ask::Close(answer)).map_err(|_| anyhow!("The audio thread has stopped"))?;
+        answered.recv().context("the audio thread stopped")?
     }
 
     fn with_decks(first: rodio::Player, second: rodio::Player, output: Output) -> Self {
@@ -1010,7 +1047,7 @@ impl Player {
             moved: Arc::default(),
             lost: RefCell::default(),
             // Nobody listens, until `open_with` puts in one that is heard.
-            reopen: channel().0,
+            asks: channel().0,
         }
     }
 
@@ -2532,6 +2569,53 @@ mod tests {
         player.play(song(), 0., 0.);
         assert!(tone_level(&left(system.hear(96_000)), 96_000, 1000.) > 0.5, "at its own pitch");
         assert_at(&player, 1., 0.05);
+    }
+
+    #[test]
+    fn a_closed_output_keeps_the_song_for_the_next_one() {
+        let system = System::default();
+        let player = system.player();
+        player.play(audio(48_000, 2, noise(2, 48_000 * 4)), 0., 0.);
+        player.queue(audio(48_000, 2, noise(2, 48_000)), 0.);
+        system.hear(48_000);
+        player.pause();
+        system.hear(4_800);
+        let at = player.position();
+        player.close_output().unwrap();
+        assert_eq!(system.open(), [false], "nothing is open any more");
+        assert!(player.output_lost(), "play and seek would wait on it");
+        // A second time does no harm, nor does looking after it meanwhile.
+        player.close_output().unwrap();
+        player.poll();
+        assert_eq!((player.position(), player.loaded(), player.finished()), (at, 2, false));
+        player.reopen_output().unwrap();
+        assert!(!player.output_lost());
+        assert_eq!(system.open(), [false, true]);
+        assert!(system.hear(4_800).iter().skip(480).all(|sample| *sample == 0.), "still paused");
+        player.resume();
+        assert!(system.hear(48_000).iter().any(|sample| *sample != 0.));
+        assert_at(&player, 2., 0.05);
+    }
+
+    #[test]
+    fn a_closed_output_is_opened_again_for_a_new_song_or_place() {
+        let system = System::default();
+        let player = system.player();
+        player.play(audio(48_000, 2, noise(2, 48_000 * 4)), 0., 0.);
+        system.hear(48_000);
+        player.close_output().unwrap();
+        // No output to be had: closed is how it stays, and nothing is gone.
+        system.refuses.store(true, Ordering::Relaxed);
+        assert!(player.reopen_output().is_err());
+        assert!(player.output_lost());
+        assert_eq!(player.loaded(), 1);
+        system.refuses.store(false, Ordering::Relaxed);
+        player.stop();
+        player.reopen_output().unwrap();
+        system.hear(4_800);
+        player.play(audio(48_000, 2, noise(2, 48_000 * 4)), 0., 0.);
+        assert!(system.hear(24_000).iter().any(|sample| *sample != 0.));
+        assert_at(&player, 0.5, 0.05);
     }
 
     #[test]

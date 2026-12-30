@@ -64,7 +64,7 @@ symphh_engine::program::set_device("Phone");
 A desktop program needs neither of these two: the engine then uses the system's
 usual folders, with `symphh` under each.
 
-Two more things to know:
+Three more things to know:
 
 - On Android, `ndk-context` has to be initialised with the Java VM and the
   app's context before `Player::open()`, or opening the output panics. Android
@@ -74,6 +74,9 @@ Two more things to know:
   such as a phone call, which the engine is not told of. `output_lost()` does
   not tell of every failure of an output yet; the documentation of `Player`
   says which.
+- A paused player goes on feeding its output silence. A phone should not:
+  `Player::close_output()` closes it with everything loaded kept, and
+  `reopen_output()` carries on.
 
 Sign-in tokens go to the system keychain on Linux, macOS and Windows, and to
 a file only the user can read where there is no keychain to use. A password
