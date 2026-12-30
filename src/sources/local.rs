@@ -120,7 +120,7 @@ fn read_track(source_id: &str, path: PathBuf) -> Track {
                 if let Some(picture) = tag.pictures().first() {
                     let artist = if track.album_artist.is_empty() { &track.artist } else { &track.album_artist };
                     if let Ok(cover) = super::cover_path(&format!("local\n{artist}\n{}", track.album)) {
-                        if super::is_picture(&cover) || super::store_cover(&cover, picture.data()).is_ok() {
+                        if super::is_picture(&cover) || super::store_embedded_cover(&cover, picture.data()).is_ok() {
                             track.cover = Some(cover);
                         }
                     }

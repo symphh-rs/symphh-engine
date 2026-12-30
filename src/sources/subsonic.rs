@@ -114,12 +114,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(base: &str, username: &str, credentials: Credentials) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(60)))
-            .build()
-            .into();
-        Self { base: base.to_string(), username: username.to_string(), credentials, agent }
+        Self { base: base.to_string(), username: username.to_string(), credentials, agent: super::agent() }
     }
 
     /// Client for a saved source, using its stored secret.
@@ -794,6 +789,26 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_falls_silent_is_given_up() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (done, over) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: audio/flac\r\ncontent-length: 90000\r\n\r\nhalf");
+            // The line stays open, and nothing more comes.
+            let _ = over.recv_timeout(Duration::from_secs(20));
+        });
+        let began = std::time::Instant::now();
+        assert!(client_of(&base).download("s1", None).is_err());
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        drop(done);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn a_copy_is_asked_for_in_its_format_and_bitrate() {
         use crate::sources::{Codec, Conversion};
         let server = StandIn::start(
@@ -815,10 +830,7 @@ mod tests {
     }
 
     fn client_of(base: &str) -> Client {
-        let mut client = Client::new(base, "me", Credentials { salt: "s".into(), token: "t".into() });
-        // A proxy set on this machine must not come between the two.
-        client.agent = ureq::Agent::config_builder().proxy(None).build().into();
-        client
+        Client::new(base, "me", Credentials { salt: "s".into(), token: "t".into() })
     }
 
     #[test]

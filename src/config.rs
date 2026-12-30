@@ -1,7 +1,7 @@
 //! Which sources the user has added. Saved as JSON in the user's config
 //! directory. Secrets are never written here; see `secrets`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -568,13 +568,15 @@ pub fn load_settings() -> Settings {
         .unwrap_or_default()
 }
 
+/// Write a file so that it is whole or as it was before, also when the power
+/// goes: a phone may be out of battery at any moment.
+fn put(path: &Path, text: &str) -> Result<()> {
+    crate::sources::write_atomically(path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
+}
+
 pub fn save_settings(settings: &Settings) -> Result<()> {
     let path = config_dir()?.join("settings.json");
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(settings)?)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    put(&path, &serde_json::to_string_pretty(settings)?)
 }
 
 /// What was playing, kept between launches.
@@ -601,10 +603,7 @@ pub fn load_session() -> Session {
 
 pub fn save_session(session: &Session) -> Result<()> {
     let path = config_dir()?.join("session.json");
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string(session)?).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    put(&path, &serde_json::to_string(session)?)
 }
 
 /// A user-made list of tracks.
@@ -705,11 +704,7 @@ pub fn load_collections() -> Result<Collections> {
 
 pub fn save_collections(collections: &Collections) -> Result<()> {
     let path = config_dir()?.join("collections.json");
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(collections)?)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    put(&path, &serde_json::to_string_pretty(collections)?)
 }
 
 /// What was played on this computer. A file that is missing or cannot be
@@ -721,10 +716,7 @@ pub fn load_history() -> crate::history::History {
 
 pub fn save_history(history: &crate::history::History) -> Result<()> {
     let path = config_dir()?.join("history.json");
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string(history)?).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    put(&path, &serde_json::to_string(history)?)
 }
 
 pub fn new_id() -> String {
@@ -803,11 +795,7 @@ pub fn load_sources() -> Result<Vec<SourceConfig>> {
 
 pub fn save_sources(sources: &[SourceConfig]) -> Result<()> {
     let path = sources_file()?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(sources)?)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    put(&path, &serde_json::to_string_pretty(sources)?)
 }
 
 #[cfg(test)]

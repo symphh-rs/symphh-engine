@@ -13,6 +13,7 @@ pub mod subsonic;
 pub mod translate;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 
@@ -634,6 +635,41 @@ pub fn is_picture(path: &Path) -> bool {
         && image::guess_format(&start).is_ok()
 }
 
+/// How long a server may send nothing in the middle of a download. A phone
+/// that changes from one network to another leaves its connections open, with
+/// nothing to come from them any more, and a song would be waited for until
+/// the app is closed.
+const SILENT_AT_MOST: Duration = if cfg!(test) { Duration::from_millis(700) } else { Duration::from_secs(30) };
+
+/// What asks a music server. A download may take as long as it needs, as long
+/// as something of it keeps coming.
+fn agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(SILENT_AT_MOST));
+    // A proxy set on this machine must not come between a test and its server.
+    #[cfg(test)]
+    let config = config.proxy(None);
+    config.build().into()
+}
+
+/// Keep a cover that was inside a song, made smaller when it is more than any
+/// window shows: some are 3000 pixels wide, 36 MB each once unpacked.
+pub(crate) fn store_embedded_cover(dest: &Path, bytes: &[u8]) -> Result<()> {
+    const SIDE: u32 = 1000;
+    let size = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_dimensions();
+    if size.is_ok_and(|(width, height)| width.max(height) > SIDE)
+        && let Ok(picture) = image::load_from_memory(bytes)
+    {
+        let smaller = picture.resize(SIDE, SIDE, image::imageops::FilterType::Triangle).to_rgb8();
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&smaller)?;
+        return store_cover(dest, &bytes);
+    }
+    store_cover(dest, bytes)
+}
+
 /// Keep `bytes` as the cover at `dest`, unless they are no picture: something
 /// in front of a server can answer with a page of text instead.
 pub(crate) fn store_cover(dest: &Path, bytes: &[u8]) -> Result<()> {
@@ -647,7 +683,7 @@ pub(crate) fn store_cover(dest: &Path, bytes: &[u8]) -> Result<()> {
 /// after a crash or a power cut: written under another name, made sure to be
 /// on the disk, and only then given its name. The other name is this
 /// writer's own, so that two writing the same file each finish theirs.
-fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let nth = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1356,6 +1392,26 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         // Timed to a longer version: wrong as they stand, to be fitted by hand.
         assert_eq!(found.text, LONGER);
+    }
+
+    #[test]
+    fn a_cover_inside_a_song_is_kept_no_larger_than_is_shown() {
+        let dest = std::env::temp_dir().join(format!("symphh-embedded-test-{}", std::process::id()));
+        let png = |width, height| {
+            let mut bytes = Vec::new();
+            let picture = image::RgbImage::new(width, height);
+            picture.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+            bytes
+        };
+        store_embedded_cover(&dest, &png(2400, 1200)).unwrap();
+        let large = image::load_from_memory(&std::fs::read(&dest).unwrap()).unwrap();
+        let small = png(600, 600);
+        store_embedded_cover(&dest, &small).unwrap();
+        let kept = std::fs::read(&dest).unwrap();
+        std::fs::remove_file(&dest).unwrap();
+        assert_eq!((large.width(), large.height()), (1000, 500), "and its shape is as it was");
+        assert!(kept == small, "one that is small enough stays as it came");
+        assert!(store_embedded_cover(&dest, b"no picture").is_err());
     }
 
     #[test]

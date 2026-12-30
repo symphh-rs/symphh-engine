@@ -1,27 +1,15 @@
 //! Jellyfin servers. Sign-in exchanges the password for an access token; only
 //! the token is stored.
 
-use std::time::Duration;
-
 use anyhow::{Context as _, Result, anyhow};
 use serde::Deserialize;
 
-use super::{PlayReport, parse_iso8601};
 use super::subsonic::encode;
+use super::{PlayReport, agent, parse_iso8601};
 use crate::library::{Locator, SourceArtist, Track};
 
 const PAGE: usize = 500;
 const MAX_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
-
-fn agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(60)));
-    // A proxy set on this machine must not come between a test and its server.
-    #[cfg(test)]
-    let config = config.proxy(None);
-    config.build().into()
-}
 
 /// The `Authorization` header Jellyfin expects. `device_id` is the source id.
 fn auth_header(device_id: &str, token: Option<&str>) -> String {
@@ -408,8 +396,7 @@ mod tests {
             user_id: "u1".to_string(),
             device_id: "src-1".to_string(),
             auth: auth_header("src-1", Some("tok")),
-            // A proxy set on this machine must not come between the two.
-            agent: ureq::Agent::config_builder().proxy(None).build().into(),
+            agent: agent(),
         }
     }
 
