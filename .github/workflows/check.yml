@@ -24,12 +24,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The same machines the desktop app's release is built on.
+        # The same machines the desktop app's release is built on. The Mac is
+        # macos-26: jobs asking for macos-15 were often never given a machine
+        # from late December 2026 (github.com/actions/runner-images/issues/15291).
         include:
           - name: Linux
             os: ubuntu-22.04
           - name: macOS
-            os: macos-15
+            os: macos-26
           - name: Windows
             os: windows-latest
     steps:
@@ -81,7 +83,7 @@ jobs:
 
   ios:
     name: Compile for iOS
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v5
 
