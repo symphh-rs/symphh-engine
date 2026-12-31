@@ -2,6 +2,7 @@
 //! and knows how to fetch audio and covers. Everything here blocks: call it
 //! from a background thread.
 
+pub(crate) mod arriving;
 pub mod biography;
 pub mod jellyfin;
 pub mod collage;
@@ -15,7 +16,10 @@ pub mod translate;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
+
+pub use arriving::{Arriving, Broken};
+use arriving::Incoming;
 
 use crate::config::{SourceConfig, SourceKind};
 use crate::library::{Locator, SourceArtist, Track};
@@ -229,14 +233,56 @@ pub(crate) fn read_whole(body: &mut ureq::Body, limit: u64) -> std::io::Result<V
     Ok(bytes)
 }
 
-/// Download a remote track's audio: its own file, or the `copy` asked for.
-pub fn download(source: &SourceConfig, locator: &Locator, copy: Option<Conversion>) -> Result<Vec<u8>> {
+/// A request for audio: for all of it, or for the `part` with these bytes.
+/// The bytes are to come as they are, since places in the song are counted in
+/// them. `own`: it is the song's own file that is asked for.
+fn for_audio<B>(request: ureq::RequestBuilder<B>, own: bool, part: Option<&str>) -> ureq::RequestBuilder<B> {
+    let request = request.header("Accept-Encoding", "identity");
+    let request = if own { request.config().timeout_per_read(Some(STALLED)).build() } else { request };
+    match part {
+        Some(part) => request.header("Range", part),
+        None => request,
+    }
+}
+
+/// The reply to a request for audio, of `limit` bytes at most. `ask` makes
+/// that request again, for a part of what it asked for.
+fn incoming(
+    response: ureq::http::Response<ureq::Body>,
+    limit: u64,
+    ask: impl Fn(Option<&str>) -> Result<ureq::http::Response<ureq::Body>> + Send + 'static,
+) -> Incoming {
+    let body = move |response: ureq::http::Response<ureq::Body>| -> arriving::Body {
+        Box::new(response.into_body().into_with_config().limit(limit).reader())
+    };
+    let length = response.body().content_length();
+    let gives_parts = said(&response, "accept-ranges").is_some_and(|parts| parts.trim().eq_ignore_ascii_case("bytes"));
+    let part = length.filter(|_| gives_parts).map(|length| -> arriving::Part {
+        Box::new(move |range| {
+            let (first, last) = (range.start, range.end - 1);
+            let response = ask(Some(&format!("bytes={first}-{last}")))?;
+            // Of a file that is no longer the same one, no part is of use.
+            let right = response.status() == 206
+                && said(&response, "content-range") == Some(format!("bytes {first}-{last}/{length}").as_str());
+            Ok(right.then(|| body(response)))
+        })
+    });
+    Incoming { body: body(response), length, part }
+}
+
+fn said<'a, B>(response: &'a ureq::http::Response<B>, header: &str) -> Option<&'a str> {
+    response.headers().get(header)?.to_str().ok()
+}
+
+/// Ask for a remote track's audio: its own file, or the `copy` asked for.
+/// This returns when the reply begins.
+fn begin(source: &SourceConfig, locator: &Locator, copy: Option<Conversion>) -> Result<Incoming> {
     match (&source.kind, locator) {
         (SourceKind::Subsonic { url, username }, Locator::Subsonic(id)) => {
-            subsonic::Client::for_source(&source.id, url, username)?.download(id, copy)
+            subsonic::Client::for_source(&source.id, url, username)?.stream(id, copy)
         }
         (SourceKind::Jellyfin { url, user_id, .. }, Locator::Jellyfin(id)) => {
-            jellyfin::Client::for_source(&source.id, url, user_id)?.download(id, copy)
+            jellyfin::Client::for_source(&source.id, url, user_id)?.stream(id, copy)
         }
         _ => bail!("This track does not belong to its source any more. Rescan the source."),
     }
@@ -641,6 +687,11 @@ pub fn is_picture(path: &Path) -> bool {
 /// the app is closed.
 const SILENT_AT_MOST: Duration = if cfg!(test) { Duration::from_millis(700) } else { Duration::from_secs(30) };
 
+/// The same for a song's own file, which somebody is listening to and which
+/// can mostly be asked for anew from where it stopped. A copy can take the
+/// server longer, which is still making it, and comes only from its beginning.
+const STALLED: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(12) };
+
 /// What asks a music server. A download may take as long as it needs, as long
 /// as something of it keeps coming.
 fn agent() -> ureq::Agent {
@@ -699,6 +750,9 @@ pub(crate) fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(written?)
 }
 
+/// The largest file that is taken for a song.
+const MAX_SONG_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// The smallest and largest size the song cache can be set to, in megabytes.
 pub const SONG_CACHE_MB: (u32, u32) = (100, 30 * 1024);
 
@@ -709,11 +763,60 @@ fn song_cache_dir() -> Result<PathBuf> {
 }
 
 /// A remote track's audio, ready to play.
+#[derive(Clone)]
 pub enum Song {
     /// In the song cache on disk.
     File(PathBuf),
-    /// Downloaded and held in memory for as long as it plays.
-    Memory(Vec<u8>),
+    /// On its way from the server, to be played meanwhile.
+    Arriving(Arriving),
+}
+
+impl Song {
+    /// Its place in the song cache, if it has one by now.
+    pub fn file(&self) -> Option<PathBuf> {
+        match self {
+            Song::File(path) => Some(path.clone()),
+            Song::Arriving(song) => song.file(),
+        }
+    }
+
+    /// How much memory it takes, or will take once all of it is here.
+    pub fn in_memory(&self) -> usize {
+        match self {
+            Song::File(_) => 0,
+            Song::Arriving(song) => song.in_memory(),
+        }
+    }
+
+    /// Whether all of it is here, so that it can be opened without waiting.
+    pub fn is_here(&self) -> bool {
+        match self {
+            Song::File(_) => true,
+            Song::Arriving(song) => song.is_over() && song.broken().is_none(),
+        }
+    }
+
+    /// Whether it broke off, and why.
+    pub fn broken(&self) -> Option<Broken> {
+        match self {
+            Song::File(_) => None,
+            Song::Arriving(song) => song.broken(),
+        }
+    }
+
+    /// Open it. This waits for the beginning of a song that is on its way; for
+    /// one that `is_here` it takes a moment. A file that is no song is taken
+    /// out of the song cache.
+    pub fn open(&self) -> Result<crate::player::Audio> {
+        let opened = match self {
+            Song::File(path) => crate::player::Audio::from_file(path),
+            Song::Arriving(song) => crate::player::Audio::arriving(song),
+        };
+        if let (Err(_), Some(file)) = (&opened, self.file()) {
+            let _ = std::fs::remove_file(file);
+        }
+        opened
+    }
 }
 
 /// The most audio held in memory at once when the song cache is off: the
@@ -728,6 +831,8 @@ pub struct Arrived {
     /// Its format, told from its first bytes. `None` when they are none that
     /// sympHH knows.
     pub codec: Option<Codec>,
+    /// Its size. 0 for a song on its way whose server did not say it first;
+    /// [`Arriving::size`] tells once all of it is here.
     pub bytes: u64,
     /// It is the copy that was asked for, and not the song's own file.
     pub converted: bool,
@@ -739,9 +844,9 @@ pub struct Arrived {
 
 impl Arrived {
     /// The bitrate in kbps as measured: the bytes that arrived over the
-    /// song's length. `None` for a song of unknown length.
+    /// song's length. `None` where one of the two is not known.
     pub fn kbps(&self, secs: u32) -> Option<u32> {
-        (secs > 0).then(|| (self.bytes as f64 * 8. / secs as f64 / 1000.).round() as u32)
+        (secs > 0 && self.bytes > 0).then(|| (self.bytes as f64 * 8. / secs as f64 / 1000.).round() as u32)
     }
 }
 
@@ -757,12 +862,10 @@ impl Arrived {
     /// length, no length said) the copy is taken to be whole. The song's own
     /// file is played as it is.
     ///
-    /// The engine does not ask this by itself, since the answer needs the
-    /// audio opened: the program does, with [`crate::player::Audio::total`],
-    /// before it plays what [`song`] gave it. Where the answer is no, it does
-    /// not play the copy, removes it from the song cache if it went there,
-    /// and asks for the song's own file from then on.
-    pub fn whole(&self, says: Option<std::time::Duration>, secs: u32) -> bool {
+    /// Asked when all of the copy has come. It may have begun to play by then,
+    /// so where the answer is no the program is told, with
+    /// [`Broken::cut_short`], and the copy is not kept.
+    fn whole(&self, says: Option<std::time::Duration>, secs: u32) -> bool {
         if !self.converted || secs == 0 {
             return true;
         }
@@ -815,12 +918,16 @@ impl Own {
 /// than the one asked for, it is the file. And where the size cannot say
 /// either, it is taken for a copy, since a copy taken for the song's own file
 /// would be kept and played as that file.
-fn is_own_file(arrived: Codec, bytes: u64, asked: Conversion, own: Own) -> bool {
+///
+/// `bytes` is not known where the server did not say it first. Then it is
+/// still converting, as it would know the size of a file it has.
+fn is_own_file(arrived: Codec, bytes: Option<u64>, asked: Conversion, own: Own) -> bool {
     match own.codec {
         Some(file) if file != arrived => false,
         Some(_) if arrived != asked.codec => true,
         _ => {
-            let measured = (own.secs > 0).then(|| (bytes as f64 * 8. / own.secs as f64 / 1000.).round() as u32);
+            let bytes = bytes.filter(|_| own.secs > 0);
+            let measured = bytes.map(|bytes| (bytes as f64 * 8. / own.secs as f64 / 1000.).round() as u32);
             own.kbps.zip(measured).is_some_and(|(file, measured)| measured.abs_diff(file) < measured.abs_diff(asked.kbps))
         }
     }
@@ -866,10 +973,19 @@ pub fn sniff(head: &[u8]) -> Option<Codec> {
     }
 }
 
-/// The length in bytes of the MPEG audio frame (Layer III, which is MP3)
-/// that begins with this header, and of the side information that follows
-/// the header inside it. `None` for anything that is not such a header.
-fn mp3_frame(header: [u8; 4]) -> Option<(usize, usize)> {
+/// An MPEG audio frame (Layer III, which is MP3).
+struct Mp3Frame {
+    /// Its length in bytes.
+    len: usize,
+    /// The length of the side information that follows its header.
+    side_info: usize,
+    /// How many such frames make a second.
+    a_second: f64,
+}
+
+/// The frame that begins with this header, or `None` for anything that is
+/// not such a header.
+fn mp3_frame(header: [u8; 4]) -> Option<Mp3Frame> {
     let [sync, second, third, fourth] = header;
     // Eleven bits set, then the version, and Layer III.
     if sync != 0xFF || second & 0xE0 != 0xE0 || second & 0x06 != 0x02 {
@@ -885,15 +1001,83 @@ fn mp3_frame(header: [u8; 4]) -> Option<(usize, usize)> {
     };
     let kbps = *kbps.get((third >> 4) as usize).filter(|kbps| **kbps > 0)?;
     let rate = *rates.get((third >> 2 & 3) as usize)?;
-    Some(((by_rate * kbps / rate + (third >> 1 & 1) as u32) as usize, side_info))
+    // `by_rate` is an eighth of the frame's samples, for a bitrate in thousands.
+    let a_second = rate as f64 / (by_rate as f64 / 125.);
+    Some(Mp3Frame { len: (by_rate * kbps / rate + (third >> 1 & 1) as u32) as usize, side_info, a_second })
+}
+
+/// Where the first frame of an MP3 begins. An ID3v2 tag may come before it;
+/// its length is in four bytes of seven bits.
+fn mp3_start(bytes: &[u8]) -> usize {
+    match bytes.get(..10) {
+        Some(id3) if id3.starts_with(b"ID3") => {
+            let size = id3[6..10].iter().fold(0usize, |size, byte| size << 7 | (*byte & 0x7F) as usize);
+            10 + size + if id3[5] & 0x10 != 0 { 10 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+fn mp3_frame_at(bytes: &[u8], at: usize) -> Option<Mp3Frame> {
+    bytes.get(at..at + 4).and_then(|four| mp3_frame(four.try_into().ok()?))
+}
+
+/// The tag at the start of an MP3 that says the song has no frames.
+struct EmptyTag {
+    /// The place of the frame it is in, and that frame.
+    start: usize,
+    frame: Mp3Frame,
+    /// Its own place.
+    at: usize,
+}
+
+/// Find such a tag. It is named Xing or Info, is in a first frame of its own,
+/// and is where an encoder notes, once it is done, how many frames and bytes
+/// it wrote.
+fn empty_mp3_tag(bytes: &[u8]) -> Option<EmptyTag> {
+    let start = mp3_start(bytes);
+    let frame = mp3_frame_at(bytes, start)?;
+    // The tag follows the frame's header and side information, where
+    // Symphonia looks for it, and lies inside the frame.
+    let at = start + 4 + frame.side_info;
+    if at + 16 > start + frame.len || start + frame.len > bytes.len() {
+        return None;
+    }
+    let named = &bytes[at..at + 4] == b"Xing" || &bytes[at..at + 4] == b"Info";
+    // The lowest flag says a count of frames follows.
+    let empty = named && bytes[at + 7] & 1 != 0 && bytes[at + 8..at + 12] == [0; 4];
+    empty.then_some(EmptyTag { start, frame, at })
+}
+
+/// How many bytes of a song have to be here to tell what it is and to put
+/// its tag right, going by those that are.
+fn head_enough(head: &[u8]) -> usize {
+    // No frame of an MP3 is longer than 1441 bytes.
+    if head.starts_with(b"ID3") || mp3_frame_at(head, 0).is_some() { mp3_start(head) + 1500 } else { 64 }
+}
+
+/// Fill in the tag of an MP3 of which only the beginning is here, by the
+/// song's length in the library and a little over: a decoder ends where the
+/// tag says the song does. Without a length the tag's name is taken away, and
+/// it is a frame of silence. Returns the tag's place and what was there, for
+/// [`mend_mp3_tag`] to begin with once the song is whole.
+fn guess_mp3_tag(head: &mut [u8], secs: u32) -> Option<(usize, [u8; 16])> {
+    let tag = empty_mp3_tag(head)?;
+    let bytes = head.get_mut(tag.at..tag.at + 16)?;
+    let was = <[u8; 16]>::try_from(&*bytes).ok()?;
+    if secs == 0 {
+        bytes[..4].fill(0);
+    } else {
+        let frames = ((secs as f64 + 2.) * tag.frame.a_second) as u32;
+        bytes[8..12].copy_from_slice(&frames.to_be_bytes());
+    }
+    Some((tag.at, was))
 }
 
 /// Put right the tag at the start of an MP3 that says the song has no
 /// frames. Returns whether there was one.
 ///
-/// The tag (named Xing or Info, in a first frame of its own) is where an
-/// encoder notes, once it is done, how many frames and bytes it wrote. A
-/// server that sends an MP3 while still converting it (Jellyfin does) sends
+/// A server that sends an MP3 while still converting it (Jellyfin does) sends
 /// the tag as it was written at the start, both counts still 0. Symphonia
 /// 0.5 takes the count at its word and subtracts the encoder's delay from
 /// it: a crash in a debug build, a song of 2^64 frames in a release one.
@@ -901,36 +1085,18 @@ fn mp3_frame(header: [u8; 4]) -> Option<(usize, usize)> {
 /// The whole song is here, so its frames are counted and the counts written
 /// in, as the encoder would have done; the length is then exact, also for
 /// frames of varying size. Where the frames cannot be counted to the end
-/// (the copy stops inside one), the frame with the tag is taken out
-/// instead, and Symphonia works the length out from the size, as it does
-/// for an MP3 that never had a tag.
-fn mend_mp3_tag(bytes: &mut Vec<u8>) -> bool {
-    // An ID3v2 tag may come first; its length is in four bytes of seven bits.
-    let start = match bytes.get(..10) {
-        Some(id3) if id3.starts_with(b"ID3") => {
-            let size = id3[6..10].iter().fold(0usize, |size, byte| size << 7 | (*byte & 0x7F) as usize);
-            10 + size + if id3[5] & 0x10 != 0 { 10 } else { 0 }
-        }
-        _ => 0,
-    };
-    let header = |at: usize| bytes.get(at..at + 4).and_then(|four| mp3_frame(four.try_into().ok()?));
-    let Some((frame, side_info)) = header(start) else { return false };
-    // The tag follows the frame's header and side information, where
-    // Symphonia looks for it, and lies inside the frame.
-    let tag = start + 4 + side_info;
-    if tag + 16 > start + frame || start + frame > bytes.len() {
-        return false;
-    }
-    let named = &bytes[tag..tag + 4] == b"Xing" || &bytes[tag..tag + 4] == b"Info";
-    // The lowest flag says a count of frames follows; the next, one of bytes.
+/// (the copy stops inside one), the tag's name is taken away instead, which
+/// leaves a frame of silence, and Symphonia works the length out from the
+/// size, as it does for an MP3 that never had a tag. Not a byte is added or
+/// taken out, since the song may be playing.
+fn mend_mp3_tag(bytes: &mut [u8]) -> bool {
+    let Some(EmptyTag { start, frame, at: tag }) = empty_mp3_tag(bytes) else { return false };
+    // The second flag says a count of bytes follows that of the frames.
     let flags = bytes[tag + 7];
-    if !named || flags & 1 == 0 || bytes[tag + 8..tag + 12] != [0; 4] {
-        return false;
-    }
     // The frames of sound: those after the one that holds the tag.
-    let (mut at, mut frames) = (start + frame, 0u32);
-    while let Some((next, _)) = header(at).filter(|(next, _)| at + next <= bytes.len()) {
-        at += next;
+    let (mut at, mut frames) = (start + frame.len, 0u32);
+    while let Some(next) = mp3_frame_at(bytes, at).filter(|next| at + next.len <= bytes.len()) {
+        at += next.len;
         frames += 1;
     }
     // Counted to the end of the song, or to an ID3v1 tag after it.
@@ -941,18 +1107,21 @@ fn mend_mp3_tag(bytes: &mut Vec<u8>) -> bool {
             bytes[tag + 12..tag + 16].copy_from_slice(&all.to_be_bytes());
         }
     } else {
-        bytes.drain(start..start + frame);
+        bytes[tag..tag + 4].fill(0);
     }
     true
 }
 
-/// Fetch a remote track's audio: its own file, or the `copy` asked for. It
-/// goes into the song cache when `cache_mb` gives the cache's size, otherwise
-/// into memory.
+/// Fetch a remote track's audio: its own file, or the `copy` asked for. This
+/// returns as soon as it has begun to come, with a song that can be played
+/// while the rest does ([`Song::Arriving`]). Once it is whole it goes into the
+/// song cache when `cache_mb` gives the cache's size, and otherwise stays in
+/// memory.
 ///
 /// A copy that does not come, or is no audio, gives way to the song's own
-/// file. One that comes and stops short is not caught here: the program
-/// finds it with [`Arrived::whole`]. The cache is kept under its size by removing the songs played
+/// file. One that comes and stops short is found when it has come to its end:
+/// [`Arriving::broken`] tells, and the program asks for the song's own file
+/// then. The cache is kept under its size by removing the songs played
 /// longest ago; `keep` names files that must stay (the ones playing or about
 /// to).
 pub fn song(
@@ -965,7 +1134,7 @@ pub fn song(
     let locator = &track.locator;
     let key = format!("{}\n{locator:?}", source.id);
     let own = Own::of(track);
-    let fetch = |copy: Option<Conversion>| download(source, locator, copy);
+    let fetch = |copy: Option<Conversion>| begin(source, locator, copy);
     match cache_mb {
         Some(limit_mb) => {
             let dir = song_cache_dir()?;
@@ -1001,7 +1170,7 @@ fn song_name(key: &str, copy: Option<Conversion>) -> String {
 /// data and sounds better. Then for the copy, and only then is one fetched.
 /// `own` is what the library says of the song's own file.
 fn song_with(
-    fetch: &dyn Fn(Option<Conversion>) -> Result<Vec<u8>>,
+    fetch: &dyn Fn(Option<Conversion>) -> Result<Incoming>,
     cache: Option<Cache>,
     key: &str,
     copy: Option<Conversion>,
@@ -1026,11 +1195,30 @@ fn song_with(
             return Ok(Fetched { song: Song::File(path), arrived });
         }
     }
+    // What is coming, and its beginning: enough to tell what it is.
+    let fetch = |copy: Option<Conversion>| -> Result<(Vec<u8>, Incoming)> {
+        let mut incoming = fetch(copy)?;
+        let mut head = Vec::new();
+        loop {
+            let enough = head_enough(&head);
+            if head.len() >= enough {
+                break;
+            }
+            incoming.read_until(&mut head, enough).map_err(|err| {
+                log::warn!("a song stopped at its beginning: {err}");
+                anyhow!("The connection to the server was lost.")
+            })?;
+            if head.len() < enough {
+                break;
+            }
+        }
+        Ok((head, incoming))
+    };
     let mut fell_back = false;
-    let mut bytes = match copy {
+    let (mut head, incoming) = match copy {
         None => fetch(None)?,
         Some(asked) => match fetch(Some(asked)) {
-            Ok(bytes) if sniff(&bytes).is_some() => bytes,
+            Ok(begun) if sniff(&begun.0).is_some() => begun,
             no_use => {
                 match no_use {
                     Ok(_) => log::warn!("a copy asked for as {} was not audio; fetching the song itself", asked.codec.name()),
@@ -1041,23 +1229,58 @@ fn song_with(
             }
         },
     };
-    // An MP3 sent while it was still being converted has its tag put right
-    // before it is played or kept.
-    mend_mp3_tag(&mut bytes);
-    let codec = sniff(&bytes);
+    // An MP3 sent while it was still being converted has its tag put right:
+    // roughly before it is played, and to the frame before it is kept.
+    let guessed = guess_mp3_tag(&mut head, own.secs);
+    let mend = move |bytes: &mut [u8]| {
+        if let Some((at, was)) = guessed && let Some(tag) = bytes.get_mut(at..at + was.len()) {
+            tag.copy_from_slice(&was);
+            mend_mp3_tag(bytes);
+        }
+    };
+    let codec = sniff(&head);
     // A server with no converter for the format sends the song's own file,
     // or a copy in a format it does have one for.
-    let converted = !fell_back && copy.zip(codec).is_some_and(|(asked, arrived)| !is_own_file(arrived, bytes.len() as u64, asked, own));
-    let arrived = Arrived { codec, bytes: bytes.len() as u64, converted, fell_back };
-    let Some(cache) = cache else { return Ok(Fetched { song: Song::Memory(bytes), arrived }) };
+    let converted = !fell_back && copy.zip(codec).is_some_and(|(asked, arrived)| !is_own_file(arrived, incoming.length, asked, own));
+    let arrived = Arrived { codec, bytes: incoming.length.unwrap_or(0), converted, fell_back };
+    let check = {
+        let arrived = arrived.clone();
+        move |whole: &arriving::Whole| match own.secs {
+            secs if secs > 0 && arrived.converted => is_whole(&arrived, whole, secs),
+            _ => Ok(()),
+        }
+    };
     // What is the song's own file is kept as that, whatever was asked for.
-    let path = cache.dir.join(song_name(key, copy.filter(|_| converted)));
-    write_atomically(&path, &bytes)?;
-    drop(bytes);
-    let mut staying = cache.keep.to_vec();
-    staying.push(path.clone());
-    trim_songs(cache.dir, cache.limit_mb as u64 * 1024 * 1024, &staying);
-    Ok(Fetched { song: Song::File(path), arrived })
+    let place = cache.map(|cache| {
+        let path = cache.dir.join(song_name(key, copy.filter(|_| converted)));
+        let mut staying = cache.keep.to_vec();
+        staying.push(path.clone());
+        (cache.dir.to_path_buf(), path, cache.limit_mb as u64 * 1024 * 1024, staying)
+    });
+    let keep = move |whole: &arriving::Whole| {
+        let (dir, path, limit, staying) = place?;
+        if let Err(err) = write_atomically(&path, whole.as_ref()) {
+            // It plays from memory all the same.
+            log::warn!("could not keep a song in the cache: {err:#}");
+            return None;
+        }
+        trim_songs(&dir, limit, &staying);
+        Some(path)
+    };
+    let ending = arriving::Ending { mend: Box::new(mend), check: Box::new(check), keep: Box::new(keep) };
+    let song = Arriving::start(head, incoming, codec, MAX_SONG_BYTES, ending)?;
+    Ok(Fetched { song: Song::Arriving(song), arrived })
+}
+
+/// Whether a converted copy, now that it has come to its end, is the whole
+/// song. One that cannot be opened is not.
+fn is_whole(arrived: &Arrived, copy: &arriving::Whole, secs: u32) -> Result<(), Broken> {
+    let why = match crate::player::Audio::from_bytes(copy.clone()) {
+        Ok(audio) if arrived.whole(audio.total(), secs) => return Ok(()),
+        Ok(_) => "The converted copy of this song is cut short.".to_string(),
+        Err(err) => format!("{err:#}"),
+    };
+    Err(Broken { why, cut_short: true })
 }
 
 /// Delete the least recently played songs in `dir` until what is left fits
@@ -1564,6 +1787,40 @@ mod tests {
         Some(Conversion { codec: Codec::Opus, kbps })
     }
 
+    /// A song as it was fetched, once all of it has come.
+    struct Got {
+        arrived: Arrived,
+        file: Option<PathBuf>,
+        bytes: Vec<u8>,
+    }
+
+    /// `song_with`, from a server that sends all it has at once and says how
+    /// much that is, and waited for.
+    fn fetched(
+        fetch: &dyn Fn(Option<Conversion>) -> Result<Vec<u8>>,
+        cache: Option<Cache>,
+        key: &str,
+        copy: Option<Conversion>,
+        own: Own,
+    ) -> Result<Got> {
+        let fetch = |copy: Option<Conversion>| {
+            let bytes = fetch(copy)?;
+            let length = Some(bytes.len() as u64);
+            Ok(Incoming { body: Box::new(std::io::Cursor::new(bytes)), length, part: None })
+        };
+        let Fetched { song, arrived } = song_with(&fetch, cache, key, copy, own)?;
+        let bytes = match &song {
+            Song::File(path) => std::fs::read(path)?,
+            Song::Arriving(song) => {
+                song.wait().map_err(|broken| anyhow!(broken.why))?;
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut song.reader(Default::default()), &mut bytes)?;
+                bytes
+            }
+        };
+        Ok(Got { arrived, file: song.file(), bytes })
+    }
+
     /// The song files in a cache folder.
     fn songs_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> =
@@ -1636,15 +1893,15 @@ mod tests {
         }
         // Where the frames cannot be counted to the end (the copy stops inside
         // one, half-way through the song here), the frame that holds the tag
-        // is taken out, 192 bytes of it, and the length is then worked out
-        // from the size: about half a second.
+        // loses the tag's name, and the length is then worked out from the
+        // size: about half a second.
         let mut cut = sent_early(MP3);
         cut.truncate(cut.len() / 2 + 7);
         let before = cut.clone();
         assert!(mend_mp3_tag(&mut cut));
-        assert_eq!(cut.len(), before.len() - 192);
-        assert!(cut[..68] == before[..68] && cut[68..] == before[68 + 192..]);
-        assert!(!cut.windows(4).any(|four| four == b"Info") && sniff(&cut[..64]) == Some(Codec::Mp3));
+        let changed: Vec<usize> = (0..cut.len()).filter(|at| cut[*at] != before[*at]).collect();
+        assert!(changed.len() == 4 && before[changed[0]..].starts_with(b"Info"), "{changed:?}");
+        assert!(cut.len() == before.len() && sniff(&cut[..64]) == Some(Codec::Mp3));
         let length = says(&cut).expect("a length");
         assert!(length.abs_diff(std::time::Duration::from_millis(500)) < std::time::Duration::from_millis(100), "{length:?}");
         // Nothing else is touched.
@@ -1663,13 +1920,72 @@ mod tests {
         let mp3 = Some(Conversion { codec: Codec::Mp3, kbps: 64 });
         let mut mended = mp3_sent_early();
         mend_mp3_tag(&mut mended);
-        let got = song_with(&|_| Ok(mp3_sent_early()), None, KEY, mp3, FLAC).unwrap();
-        assert!(matches!(&got.song, Song::Memory(bytes) if *bytes == mended));
+        let got = fetched(&|_| Ok(mp3_sent_early()), None, KEY, mp3, FLAC).unwrap();
+        assert!(got.file.is_none() && got.bytes == mended);
         assert_eq!(got.arrived, Arrived { codec: Some(Codec::Mp3), bytes: mended.len() as u64, converted: true, fell_back: false });
         let dir = scratch("songs-mp3-early-test");
-        let got = song_with(&|_| Ok(mp3_sent_early()), Some(Cache { dir: &dir, limit_mb: 100, keep: &[] }), KEY, mp3, FLAC).unwrap();
-        assert!(matches!(&got.song, Song::File(path) if std::fs::read(path).unwrap() == mended));
+        let got = fetched(&|_| Ok(mp3_sent_early()), Some(Cache { dir: &dir, limit_mb: 100, keep: &[] }), KEY, mp3, FLAC).unwrap();
+        assert!(std::fs::read(got.file.unwrap()).unwrap() == mended);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_mp3_sent_early_can_be_played_before_it_is_whole() {
+        let all = |audio: crate::player::Audio| audio.samples().collect::<Vec<f32>>();
+        for (name, whole) in [("constant", MP3), ("varying", MP3_VARYING)] {
+            let right = all(crate::player::Audio::from_bytes(whole.to_vec()).unwrap());
+            for secs in [1, 0] {
+                let mut early = sent_early(whole);
+                let enough = head_enough(&early[..64]);
+                assert!((68 + 192..4096).contains(&enough), "{name}: {enough}");
+                let before = early.clone();
+                let (at, was) = guess_mp3_tag(&mut early[..enough], secs).expect("an empty tag");
+                assert!(guess_mp3_tag(&mut early.clone(), secs).is_none(), "{name}: once is enough");
+                // As it is played: every sound of the song, and with its
+                // length known the encoder's lead-in is left out too.
+                let played = all(crate::player::Audio::from_bytes(early.clone()).unwrap());
+                assert!(played.len() >= right.len(), "{name}, {secs}");
+                assert!(secs == 0 || played[..right.len()] == right[..], "{name}: the same sound");
+                // What it was comes back, to be put right for good.
+                early[at..at + 16].copy_from_slice(&was);
+                assert!(early == before && mend_mp3_tag(&mut early) && early == whole, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_stops_short_is_told_and_not_kept() {
+        let dir = scratch("songs-short-test");
+        let cache = || Some(Cache { dir: &dir, limit_mb: 100, keep: &[] });
+        // Opus of a second or two, of a song that is said to have a minute.
+        let own = Own { secs: 60, ..FLAC };
+        let begin = |bytes: &[u8]| {
+            let bytes = bytes.to_vec();
+            move |_: Option<Conversion>| {
+                Ok(Incoming { body: Box::new(std::io::Cursor::new(bytes.clone())), length: None, part: None })
+            }
+        };
+        let Song::Arriving(song) = song_with(&begin(OPUS), cache(), KEY, as_opus(160), own).unwrap().song else { panic!() };
+        assert!(song.wait().unwrap_err().cut_short);
+        assert_eq!((song.file(), songs_in(&dir)), (None, Vec::new()));
+        assert!(crate::player::Audio::arriving(&song).is_err());
+        // The song's own file is taken as it is.
+        let Song::Arriving(song) = song_with(&begin(OPUS), cache(), KEY, None, own).unwrap().song else { panic!() };
+        assert_eq!(song.wait(), Ok(()));
+        assert_eq!(songs_in(&dir).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reply_that_never_says_its_length_has_no_bitrate_yet() {
+        let begin = |_: Option<Conversion>| {
+            Ok(Incoming { body: Box::new(std::io::Cursor::new(OPUS.to_vec())), length: None, part: None })
+        };
+        let got = song_with(&begin, None, KEY, as_opus(160), FLAC).unwrap();
+        assert!(got.arrived.converted && got.arrived.kbps(60).is_none());
+        let Song::Arriving(song) = got.song else { panic!() };
+        song.wait().unwrap();
+        assert_eq!(song.size(), Some(OPUS.len() as u64));
     }
 
     #[test]
@@ -1693,23 +2009,23 @@ mod tests {
         };
         let mp3 = Some(Conversion { codec: Codec::Mp3, kbps: 160 });
         for copy in [as_opus(160), as_opus(224), mp3] {
-            let fetched = song_with(&fetch, cache(), KEY, copy, FLAC).unwrap();
+            let fetched = fetched(&fetch, cache(), KEY, copy, FLAC).unwrap();
             assert!(fetched.arrived.converted, "{copy:?}");
         }
         // Each copy is found again under its own name, and nothing is fetched for it.
         let none = |_: Option<Conversion>| -> Result<Vec<u8>> { bail!("nothing should be fetched") };
-        let again = song_with(&none, cache(), KEY, as_opus(224), FLAC).unwrap();
+        let again = fetched(&none, cache(), KEY, as_opus(224), FLAC).unwrap();
         assert_eq!(again.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: true, fell_back: false });
         // The song's own file is kept beside them, named as it always was.
         let own = format!("{:x}.audio", md5::compute(KEY));
-        let first = song_with(&fetch, cache(), KEY, None, FLAC).unwrap();
-        assert!(matches!(&first.song, Song::File(path) if *path == dir.join(&own)));
+        let first = fetched(&fetch, cache(), KEY, None, FLAC).unwrap();
+        assert!(first.file == Some(dir.join(&own)));
         let names = songs_in(&dir);
         assert_eq!(names.len(), 4, "{names:?}");
         // With both kept, it is the song's own file that plays, also where a copy is wanted.
         for copy in [None, as_opus(224), mp3] {
-            let again = song_with(&none, cache(), KEY, copy, FLAC).unwrap();
-            assert!(matches!(&again.song, Song::File(path) if *path == dir.join(&own)), "{copy:?}");
+            let again = fetched(&none, cache(), KEY, copy, FLAC).unwrap();
+            assert!(again.file == Some(dir.join(&own)), "{copy:?}");
             let own = Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false };
             assert_eq!(again.arrived, own, "{copy:?}");
         }
@@ -1725,15 +2041,15 @@ mod tests {
             asked.borrow_mut().push(copy);
             Ok(if copy.is_some() { OPUS.to_vec() } else { OWN.to_vec() })
         };
-        let got = song_with(&fetch, None, KEY, aac, FLAC).unwrap();
+        let got = fetched(&fetch, None, KEY, aac, FLAC).unwrap();
         assert_eq!(got.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: true, fell_back: false });
         // Kept, it is kept as a copy: the song's own file is still to be fetched when that is wanted.
         let dir = scratch("songs-other-format-test");
         let cache = || Some(Cache { dir: &dir, limit_mb: 100, keep: &[] });
-        song_with(&fetch, cache(), KEY, aac, FLAC).unwrap();
+        fetched(&fetch, cache(), KEY, aac, FLAC).unwrap();
         assert!(!songs_in(&dir).contains(&format!("{:x}.audio", md5::compute(KEY))), "not under the name of the song's own file");
         asked.borrow_mut().clear();
-        let own = song_with(&fetch, cache(), KEY, None, FLAC).unwrap();
+        let own = fetched(&fetch, cache(), KEY, None, FLAC).unwrap();
         assert_eq!(*asked.borrow(), [None]);
         assert_eq!(own.arrived, Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false });
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1744,20 +2060,22 @@ mod tests {
         let mp3 = Conversion { codec: Codec::Mp3, kbps: 160 };
         // An MP3 at 320 kbps, a hundred seconds long: four million bytes.
         let own = Own { codec: Some(Codec::Mp3), kbps: Some(320), secs: 100 };
-        assert!(is_own_file(Codec::Mp3, 4_000_000, mp3, own), "as large as the song itself: nothing was converted");
-        assert!(!is_own_file(Codec::Mp3, 2_000_000, mp3, own), "as large as the copy asked for");
+        assert!(is_own_file(Codec::Mp3, Some(4_000_000), mp3, own), "as large as the song itself: nothing was converted");
+        assert!(!is_own_file(Codec::Mp3, Some(2_000_000), mp3, own), "as large as the copy asked for");
+        // One of a length the server does not know is still being made.
+        assert!(!is_own_file(Codec::Mp3, None, mp3, own));
         // Where the library does not say how long or how large the song is, what came as asked is taken for the copy.
-        assert!(!is_own_file(Codec::Mp3, 4_000_000, mp3, Own { secs: 0, ..own }));
-        assert!(!is_own_file(Codec::Mp3, 4_000_000, mp3, Own { kbps: None, ..own }));
+        assert!(!is_own_file(Codec::Mp3, Some(4_000_000), mp3, Own { secs: 0, ..own }));
+        assert!(!is_own_file(Codec::Mp3, Some(4_000_000), mp3, Own { kbps: None, ..own }));
         // The format alone settles it where the song's own is another.
         let flac = Own { codec: Some(Codec::Flac), kbps: Some(1000), secs: 100 };
-        assert!(!is_own_file(Codec::Mp3, 12_500_000, mp3, flac), "an MP3 of a FLAC is a copy, however large");
-        assert!(!is_own_file(Codec::Opus, 2_000_000, mp3, flac), "and so is anything else that is not FLAC");
-        assert!(is_own_file(Codec::Flac, 12_500_000, mp3, flac));
+        assert!(!is_own_file(Codec::Mp3, Some(12_500_000), mp3, flac), "an MP3 of a FLAC is a copy, however large");
+        assert!(!is_own_file(Codec::Opus, Some(2_000_000), mp3, flac), "and so is anything else that is not FLAC");
+        assert!(is_own_file(Codec::Flac, Some(12_500_000), mp3, flac));
         // A file type that can hold several formats (OGG) says nothing: the size decides.
         let ogg = Own { codec: None, kbps: Some(500), secs: 100 };
-        assert!(is_own_file(Codec::Vorbis, 6_250_000, mp3, ogg));
-        assert!(!is_own_file(Codec::Opus, 2_000_000, mp3, ogg));
+        assert!(is_own_file(Codec::Vorbis, Some(6_250_000), mp3, ogg));
+        assert!(!is_own_file(Codec::Opus, Some(2_000_000), mp3, ogg));
     }
 
     #[test]
@@ -1802,19 +2120,19 @@ mod tests {
 
     #[test]
     fn a_copy_is_called_converted_only_when_it_is_one() {
-        let got = song_with(&|_| Ok(OPUS.to_vec()), None, KEY, as_opus(160), FLAC).unwrap();
+        let got = fetched(&|_| Ok(OPUS.to_vec()), None, KEY, as_opus(160), FLAC).unwrap();
         assert_eq!(got.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: true, fell_back: false });
-        assert!(matches!(&got.song, Song::Memory(bytes) if bytes == OPUS));
+        assert!(got.file.is_none() && got.bytes == OPUS);
         // A server with no converter sends the song's own file, whatever it was asked for.
-        let got = song_with(&|_| Ok(OWN.to_vec()), None, KEY, as_opus(160), FLAC).unwrap();
+        let got = fetched(&|_| Ok(OWN.to_vec()), None, KEY, as_opus(160), FLAC).unwrap();
         assert_eq!(got.arrived, Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false });
         // Kept, it is kept as the song's own file.
         let dir = scratch("songs-unconverted-test");
-        song_with(&|_| Ok(OWN.to_vec()), Some(Cache { dir: &dir, limit_mb: 100, keep: &[] }), KEY, as_opus(160), FLAC).unwrap();
+        fetched(&|_| Ok(OWN.to_vec()), Some(Cache { dir: &dir, limit_mb: 100, keep: &[] }), KEY, as_opus(160), FLAC).unwrap();
         assert_eq!(songs_in(&dir), [format!("{:x}.audio", md5::compute(KEY))]);
         std::fs::remove_dir_all(&dir).unwrap();
         // A song's own file is never a conversion, also when it is Opus.
-        let got = song_with(&|_| Ok(OPUS.to_vec()), None, KEY, None, FLAC).unwrap();
+        let got = fetched(&|_| Ok(OPUS.to_vec()), None, KEY, None, FLAC).unwrap();
         assert_eq!(got.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: false, fell_back: false });
     }
 
@@ -1827,10 +2145,10 @@ mod tests {
             asked.borrow_mut().push(copy);
             Ok(if copy.is_some() { OPUS.to_vec() } else { OWN.to_vec() })
         };
-        let first = song_with(&fetch, cache(), KEY, None, FLAC).unwrap();
-        let again = song_with(&fetch, cache(), KEY, as_opus(160), FLAC).unwrap();
+        let first = fetched(&fetch, cache(), KEY, None, FLAC).unwrap();
+        let again = fetched(&fetch, cache(), KEY, as_opus(160), FLAC).unwrap();
         assert_eq!(*asked.borrow(), [None], "the copy is not asked for");
-        assert!(matches!((&first.song, &again.song), (Song::File(a), Song::File(b)) if a == b));
+        assert!(first.file.is_some() && first.file == again.file);
         assert_eq!(again.arrived, Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false });
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1849,21 +2167,21 @@ mod tests {
                 }
             };
             let cache = kept.then_some(Cache { dir: &dir, limit_mb: 100, keep: &[] });
-            let got = song_with(&fetch, cache, KEY, as_opus(160), FLAC).unwrap();
+            let got = fetched(&fetch, cache, KEY, as_opus(160), FLAC).unwrap();
             assert_eq!(*asked.borrow(), [as_opus(160), None], "{bad}, kept: {kept}");
             let own = Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: true };
             assert_eq!(got.arrived, own, "{bad}, kept: {kept}");
             if kept {
                 // Nothing is left under the copy's name.
                 assert_eq!(songs_in(&dir), [format!("{:x}.audio", md5::compute(KEY))], "{bad}");
-                assert!(matches!(&got.song, Song::File(path) if std::fs::read(path).unwrap() == OWN));
+                assert!(std::fs::read(got.file.unwrap()).unwrap() == OWN);
             } else {
-                assert!(matches!(&got.song, Song::Memory(bytes) if bytes == OWN), "{bad}");
+                assert!(got.file.is_none() && got.bytes == OWN, "{bad}");
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }
         // When the song's own file cannot be had either, that is the error.
-        assert!(song_with(&|_| bail!("the server is down"), None, KEY, as_opus(160), FLAC).is_err());
+        assert!(fetched(&|_| bail!("the server is down"), None, KEY, as_opus(160), FLAC).is_err());
     }
 
     #[test]

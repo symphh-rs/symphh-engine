@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
-use super::{Codec, Conversion, PlayReport, parse_iso8601};
+use super::{Codec, Conversion, Incoming, PlayReport, parse_iso8601};
 use serde::Deserialize;
 
 use crate::library::{Locator, SourceArtist, Track};
@@ -15,8 +15,14 @@ use crate::library::{Locator, SourceArtist, Track};
 const API_VERSION: &str = "1.16.1";
 const CLIENT_NAME: &str = "symphh";
 const PAGE: usize = 500;
-/// Largest audio file we will download to play.
-const MAX_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
+/// More than any reply takes that says why there is no song.
+const MAX_COMPLAINT_BYTES: u64 = 1024 * 1024;
+/// Whether a server answers in JSON: it does so, with a 200 status, where it
+/// has no file to send.
+fn is_json(response: &ureq::http::Response<ureq::Body>) -> bool {
+    super::said(response, "content-type").is_some_and(|kind| kind.contains("json"))
+}
+
 /// How long the body of one JSON reply may take. Without a limit, a connection
 /// that goes silent part-way would be waited for without end.
 const JSON_BODY_TIME: Duration = Duration::from_secs(3 * 60);
@@ -269,12 +275,7 @@ impl Client {
             .get(&self.url(endpoint, params))
             .call()
             .map_err(|e| anyhow!("Could not reach {}: {e}", self.base))?;
-        // Errors come back as JSON with a 200 status instead of the file.
-        let is_json = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("json"));
+        let is_json = is_json(&response);
         let bytes = super::read_whole(response.body_mut(), limit)
             .map_err(|e| anyhow!("Download from {} failed: {e}", self.base))?;
         if is_json {
@@ -284,17 +285,31 @@ impl Client {
         Ok(bytes)
     }
 
-    /// Download a song's audio: in its original format, or as the `copy`
+    /// Ask for a song's audio: in its original format, or as the `copy`
     /// asked for, which the server makes with its converter. A server that
     /// has no converter for the format sends what it has instead, so what
-    /// comes back is not always what was asked for.
-    pub fn download(&self, song_id: &str, copy: Option<Conversion>) -> Result<Vec<u8>> {
-        let Some(copy) = copy else {
-            return self.get_bytes("stream", &[("id", song_id), ("format", "raw")], MAX_STREAM_BYTES);
+    /// comes back is not always what was asked for. This returns when the
+    /// reply begins.
+    pub(crate) fn stream(&self, song_id: &str, copy: Option<Conversion>) -> Result<Incoming> {
+        let url = match copy {
+            None => self.url("stream", &[("id", song_id), ("format", "raw")]),
+            Some(copy) => {
+                let kbps = copy.kbps.to_string();
+                self.url("stream", &[("id", song_id), ("format", asked_as(copy.codec)), ("maxBitRate", kbps.as_str())])
+            }
         };
-        let kbps = copy.kbps.to_string();
-        let params = [("id", song_id), ("format", asked_as(copy.codec)), ("maxBitRate", kbps.as_str())];
-        self.get_bytes("stream", &params, MAX_STREAM_BYTES)
+        let (agent, base) = (self.agent.clone(), self.base.clone());
+        let ask = move |part: Option<&str>| {
+            super::for_audio(agent.get(&url), copy.is_none(), part).call().map_err(|e| anyhow!("Could not reach {base}: {e}"))
+        };
+        let mut response = ask(None)?;
+        if is_json(&response) {
+            let said = super::read_whole(response.body_mut(), MAX_COMPLAINT_BYTES)
+                .map_err(|e| anyhow!("Download from {} failed: {e}", self.base))?;
+            parse_response(&String::from_utf8_lossy(&said))?;
+            bail!("{} sent no data", self.base);
+        }
+        Ok(super::incoming(response, super::MAX_SONG_BYTES, ask))
     }
 
     /// Lyrics as LRC-style text (timed when the server has timings), or `None`.
@@ -610,6 +625,8 @@ fn parse_response(text: &str) -> Result<Response> {
 mod tests {
     use super::*;
     use crate::sources::StandIn;
+    use crate::sources::arriving::tests::{FileServer, all_of};
+    use std::io::Read as _;
 
     #[test]
     fn token_matches_the_subsonic_spec_example() {
@@ -782,7 +799,7 @@ mod tests {
         }
         pieces.extend(b"0\r\n\r\n");
         for (reply, how) in [(whole, "its length said first"), (pieces, "in pieces")] {
-            let bytes = client_of(&stand_in_sending(reply)).download("s1", None).unwrap();
+            let bytes = client_of(&stand_in_sending(reply)).cover("c1").unwrap();
             assert!(bytes == song, "{how}");
             assert_eq!(bytes.capacity(), bytes.len(), "{how}");
         }
@@ -802,10 +819,35 @@ mod tests {
             let _ = over.recv_timeout(Duration::from_secs(20));
         });
         let began = std::time::Instant::now();
-        assert!(client_of(&base).download("s1", None).is_err());
+        let mut reply = client_of(&base).stream("s1", None).unwrap();
+        assert!(reply.body.read_to_end(&mut Vec::new()).is_err());
         assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
         drop(done);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_complaint_in_place_of_a_song_is_the_error() {
+        let refused = r#"{"subsonic-response":{"status":"failed","error":{"code":50,"message":"not for you"}}}"#;
+        let server = StandIn::start(StandIn::json(refused));
+        let err = client_of(&server.base).stream("s1", None).err().expect("an error");
+        assert!(format!("{err:#}").contains("not for you"), "{err:#}");
+    }
+
+    #[test]
+    fn a_song_is_fetched_in_parts_where_the_server_gives_them() {
+        let song: Vec<u8> = (0..2_000_000u32).map(|i| (i % 251) as u8).collect();
+        let server = FileServer::start(song.clone(), true, None);
+        let reply = client_of(&server.base).stream("s1", None).unwrap();
+        assert_eq!(reply.length, Some(2_000_000));
+        let mut middle = Vec::new();
+        let part = reply.part.as_ref().expect("parts")(1_000_000..1_000_100).unwrap().expect("that part");
+        std::io::BufReader::new(part).read_to_end(&mut middle).unwrap();
+        assert!(middle == song[1_000_000..1_000_100]);
+        assert_eq!(server.ranges(), [None, Some("bytes=1000000-1000099".to_string())]);
+        // One that gives none says so by saying nothing.
+        let server = FileServer::start(song, false, None);
+        assert!(client_of(&server.base).stream("s1", None).unwrap().part.is_none());
     }
 
     #[test]
@@ -817,7 +859,7 @@ mod tests {
         let client = client_of(&server.base);
         let copy = |codec, kbps| Some(Conversion { codec, kbps });
         for wanted in [None, copy(Codec::Opus, 160), copy(Codec::Aac, 224), copy(Codec::Mp3, 64)] {
-            assert_eq!(client.download("s1", wanted).unwrap(), b"OggS", "{wanted:?}");
+            assert_eq!(all_of(client.stream("s1", wanted).unwrap()), b"OggS", "{wanted:?}");
         }
         let asked = server.asked_for();
         assert_eq!(asked.len(), 4);

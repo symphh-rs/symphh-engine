@@ -1,6 +1,7 @@
 //! Audio output and processing.
 //!
-//! Sound goes decoder → `Dsp` (levelling, equaliser) → `Resample` (to the
+//! Sound goes decoder (on a thread of its own while the song is still
+//! arriving, see `ahead`) → `Dsp` (levelling, equaliser) → `Resample` (to the
 //! output's rate) → `Fit` (to the output's channels; balance, mono) → `Limit`
 //! (nothing over full volume) → `Faded` (the deck's fade) → `Tap` (copy for
 //! the visualiser) → one of two decks → the output device.
@@ -13,7 +14,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -26,10 +27,12 @@ use rodio::mixer::Mixer;
 use rodio::{DeviceSinkBuilder, DeviceSinkError, DeviceTrait as _, MixerDeviceSink};
 use serde::{Deserialize, Serialize};
 
+use crate::ahead::{Ahead, Wait};
 use crate::channels::{Fit, Surround, carrying};
 use crate::equaliser::{Band, Biquad};
 use crate::limiter::{Held, Limit};
 use crate::resample::{Layout, Resample, Resampling};
+use crate::sources::{Arriving, Codec, sniff};
 
 /// Centre frequencies of the equaliser's ten bands, an octave apart.
 pub const EQ_BANDS: [f32; 10] = [31., 62., 125., 250., 500., 1000., 2000., 4000., 8000., 16000.];
@@ -549,36 +552,74 @@ impl<S: rodio::Source> rodio::Source for RunUp<S> {
 }
 
 /// Decoded audio, ready to hand to the player.
-pub struct Audio(Box<dyn rodio::Source + Send>);
+pub struct Audio {
+    sound: Box<dyn rodio::Source + Send>,
+    /// For a song that may have to be waited for.
+    wait: Option<Arc<Wait>>,
+}
 
 impl Audio {
     pub fn from_file(path: &Path) -> Result<Self> {
-        use std::io::{Read as _, Seek as _};
         let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let mut head = [0u8; 64];
         let read = file.read(&mut head).unwrap_or(0);
         file.rewind().with_context(|| format!("reading {}", path.display()))?;
         let decoder =
             rodio::Decoder::try_from(file).map_err(|e| anyhow!("Can't play {}: {e}", path.display()))?;
-        Ok(Self::of(decoder, &head[..read]))
+        Ok(Self::of(Self::with_run_up(decoder, sniff(&head[..read]))))
     }
 
-    /// Audio held in memory (a downloaded track), with seeking enabled.
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let head = bytes[..bytes.len().min(64)].to_vec();
-        Ok(Self::of(decode(bytes)?, &head))
+    /// Audio held in memory, with seeking enabled.
+    pub fn from_bytes(bytes: impl AsRef<[u8]> + Send + Sync + 'static) -> Result<Self> {
+        let len = bytes.as_ref().len();
+        let codec = sniff(&bytes.as_ref()[..len.min(64)]);
+        Ok(Self::of(Self::with_run_up(decode(Cursor::new(bytes), Some(len as u64))?, codec)))
+    }
+
+    /// A song that may still be on its way. Waits until there is enough of it
+    /// to begin with, so it is not to be called where nothing may wait. The
+    /// rest can be slow to come, or not come at all: [`Player::waiting`] and
+    /// [`Player::broken_off`] tell.
+    pub fn arriving(song: &Arriving) -> Result<Self> {
+        if song.is_over() {
+            // Known to be no use before any of it was heard.
+            if let Some(broken) = song.broken() {
+                return Err(anyhow!(broken.why));
+            }
+            return Ok(Self::of(Self::decoder_of(song, true, Arc::default())?));
+        }
+        let ahead = Ahead::new(song)?;
+        let wait = Some(ahead.wait());
+        Ok(Self { sound: Box::new(ahead), wait })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn samples(self) -> Box<dyn rodio::Source + Send> {
+        self.sound
+    }
+
+    /// A decoder for an arriving song. One that `jumps` may look anywhere in
+    /// the song as it is opened; the other asks for one byte after the other.
+    /// `stop` ends whatever it waits for.
+    pub(crate) fn decoder_of(song: &Arriving, jumps: bool, stop: Arc<AtomicBool>) -> Result<Box<dyn rodio::Source + Send>> {
+        let len = song.size().filter(|_| jumps);
+        Ok(Self::with_run_up(decode(song.reader(stop), len)?, song.codec()))
     }
 
     /// How long the song is, where its decoder can say.
     pub fn total(&self) -> Option<Duration> {
-        self.0.total_duration()
+        self.sound.total_duration()
     }
 
-    /// A decoder as the player takes it. `head` is how its song begins.
-    fn of(decoder: impl rodio::Source + Send + 'static, head: &[u8]) -> Self {
-        match crate::sources::sniff(head) {
-            Some(crate::sources::Codec::Opus) => Self(Box::new(RunUp(decoder))),
-            _ => Self(Box::new(decoder)),
+    fn of(sound: Box<dyn rodio::Source + Send>) -> Self {
+        Self { sound, wait: None }
+    }
+
+    /// A decoder as the player takes it.
+    fn with_run_up(decoder: impl rodio::Source + Send + 'static, codec: Option<Codec>) -> Box<dyn rodio::Source + Send> {
+        match codec {
+            Some(Codec::Opus) => Box::new(RunUp(decoder)),
+            _ => Box::new(decoder),
         }
     }
 }
@@ -919,6 +960,8 @@ pub struct Player {
     current: Cell<u64>,
     /// Each source's levelling gain, by its number.
     gains: RefCell<Vec<(u64, Arc<Gain>)>>,
+    /// The songs that may have to be waited for, by their numbers.
+    waits: RefCell<Vec<(u64, Arc<Wait>)>>,
     speed: Cell<f32>,
     /// Where the last seek in a song went, and what its deck was given for it.
     sought: Cell<Option<Mark>>,
@@ -1031,6 +1074,7 @@ impl Player {
             started: Cell::new(0),
             current: Cell::new(0),
             gains: RefCell::default(),
+            waits: RefCell::default(),
             speed: Cell::new(1.),
             sought: Cell::new(None),
             turned: Cell::new(None),
@@ -1056,7 +1100,10 @@ impl Player {
         // A source that has been dropped has let go of its gain.
         gains.retain(|(_, gain)| Arc::strong_count(gain) > 1);
         gains.push((self.started.get(), gain.clone()));
-        let processed = Dsp::new(audio.0, self.shared.clone(), gain);
+        let mut waits = self.waits.borrow_mut();
+        waits.retain(|(_, wait)| Arc::strong_count(wait) > 1);
+        waits.extend(audio.wait.map(|wait| (self.started.get(), wait)));
+        let processed = Dsp::new(audio.sound, self.shared.clone(), gain);
         let (rate, channels) = self.layout;
         let resampled = Resample::new(processed, rate, self.shared.clone(), layout.clone());
         let channels = rodio::ChannelCount::new(channels).unwrap_or(rodio::ChannelCount::MIN);
@@ -1210,6 +1257,34 @@ impl Player {
         self.deck().player.empty()
     }
 
+    /// What is known of the waiting for the song with this number. `None`
+    /// for a song that was all there from the start.
+    fn wait_of(&self, song: u64) -> Option<Arc<Wait>> {
+        self.waits.borrow().iter().find(|(id, _)| *id == song).map(|(_, wait)| wait.clone())
+    }
+
+    /// The same for the song that is playing.
+    fn wait(&self) -> Option<Arc<Wait>> {
+        if self.finished() {
+            return None;
+        }
+        // Until a new song's first sound, it is the one last told to play.
+        self.wait_of(self.recent.lock().map_or(self.current.get(), |recent| recent.owner.max(self.current.get())))
+    }
+
+    /// Whether the song is silent for now, because the rest of it has yet to
+    /// arrive. Its place stands still meanwhile, and it goes on by itself.
+    pub fn waiting(&self) -> bool {
+        self.wait().is_some_and(|wait| wait.waiting())
+    }
+
+    /// Whether all that came of the song has been played, and no more of it
+    /// will come. It stays silent, and is not `finished`, until it is
+    /// replaced: by the same song, fetched anew, or by the next.
+    pub fn broken_off(&self) -> bool {
+        self.wait().is_some_and(|wait| wait.broken())
+    }
+
     /// How far into the track playback is.
     pub fn position(&self) -> Duration {
         self.place().map_or(Duration::ZERO, |now| now.at)
@@ -1247,7 +1322,10 @@ impl Player {
             Some(sought) => (sought.at, sought.read),
             None => (Duration::ZERO, Duration::ZERO),
         };
-        Some(Mark { song, at: at + read.saturating_sub(given).mul_f32(self.speed.get()), read })
+        // The silence while a song was waited for is no part of it.
+        let silent = self.wait_of(song).map_or(Duration::ZERO, |wait| wait.silent());
+        let played = read.saturating_sub(given).mul_f32(self.speed.get()).saturating_sub(silent);
+        Some(Mark { song, at: at + played, read })
     }
 
     /// Jump to a point in the track. Refused with nothing loaded: the deck
@@ -1288,15 +1366,14 @@ impl Player {
     }
 }
 
-/// Decode audio held in memory (a downloaded track), with seeking enabled.
-fn decode(bytes: Vec<u8>) -> Result<rodio::Decoder<Cursor<Vec<u8>>>> {
-    let len = bytes.len() as u64;
-    rodio::Decoder::builder()
-        .with_data(Cursor::new(bytes))
-        .with_byte_len(len)
-        .with_seekable(true)
-        .build()
-        .map_err(|e| anyhow!("Can't play this track: {e}"))
+/// Decode audio. With its length given, seeking is enabled.
+fn decode<R: Read + Seek + Send + Sync + 'static>(data: R, len: Option<u64>) -> Result<rodio::Decoder<R>> {
+    let decoder = rodio::Decoder::builder().with_data(data);
+    let decoder = match len {
+        Some(len) => decoder.with_byte_len(len).with_seekable(true),
+        None => decoder.with_seekable(false),
+    };
+    decoder.build().map_err(|e| anyhow!("Can't play this track: {e}"))
 }
 
 #[cfg(test)]
@@ -1305,6 +1382,12 @@ mod tests {
     use crate::equaliser::Shape;
     use rodio::Source as _;
     use std::num::NonZero;
+
+    /// The bare decoder of a song held in memory.
+    fn decode(bytes: Vec<u8>) -> Result<rodio::Decoder<Cursor<Vec<u8>>>> {
+        let len = bytes.len() as u64;
+        super::decode(Cursor::new(bytes), Some(len))
+    }
 
     /// Two seconds of 16-bit mono PCM as a WAV file.
     fn wav() -> Vec<u8> {
@@ -1479,7 +1562,7 @@ mod tests {
 
     #[test]
     fn opus_seeks_without_a_burst() {
-        let mut song = Audio::from_bytes(OPUS_STEREO.to_vec()).unwrap().0;
+        let mut song = Audio::from_bytes(OPUS_STEREO.to_vec()).unwrap().sound;
         song.try_seek(Duration::from_millis(500)).unwrap();
         let after: Vec<f32> = song.collect();
         // Half a second is left. The place sought is counted with the
@@ -1499,7 +1582,7 @@ mod tests {
         assert!(whole.total().is_some_and(|total| total.abs_diff(Duration::from_secs(1)) <= Duration::from_millis(10)));
         let cut = Audio::from_bytes(OPUS_STEREO[..OPUS_STEREO.len() * 3 / 5].to_vec()).unwrap();
         assert_eq!(cut.total(), None);
-        let frames = cut.0.count() / 2;
+        let frames = cut.sound.count() / 2;
         assert!((9_600..40_000).contains(&frames), "{frames} frames of the 48,000 play");
     }
 
@@ -1516,7 +1599,7 @@ mod tests {
         std::fs::write(&path, OPUS_STEREO).unwrap();
         let audio = Audio::from_file(&path);
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(audio.unwrap().0.count(), 96_000);
+        assert_eq!(audio.unwrap().sound.count(), 96_000);
     }
 
     /// Opus has Vorbis's order of channels (in 5.1: left, centre, right, the
@@ -1708,7 +1791,7 @@ mod tests {
     fn a_fade_turns_down_a_limited_song() {
         let player = player(48_000);
         player.decks[0].fade.set(0.5, 0.1);
-        let out: Vec<f32> = player.chain(Audio(Box::new(tone(1000., 2))), 0, TO_TWICE_FULL, 0.5).collect();
+        let out: Vec<f32> = player.chain(Audio::of(Box::new(tone(1000., 2))), 0, TO_TWICE_FULL, 0.5).collect();
         assert!((peak(&out) - 0.5).abs() < 0.01, "{}", peak(&out));
     }
 
@@ -1717,7 +1800,7 @@ mod tests {
         let player = player(48_000);
         player.decks[0].fade.set(0., 0.5);
         player.decks[1].fade.set(1., 0.5);
-        let chain = |deck, level| player.chain(Audio(Box::new(tone(1000., 2))), deck, TO_TWICE_FULL, level);
+        let chain = |deck, level| player.chain(Audio::of(Box::new(tone(1000., 2))), deck, TO_TWICE_FULL, level);
         let mixed: Vec<f32> = chain(0, 1.).zip(chain(1, 0.)).map(|(old, new)| old + new).collect();
         let loudest = mixed.iter().fold(0f32, |m, v| m.max(v.abs()));
         assert!((0.99..=1.001).contains(&loudest), "{loudest}");
@@ -1789,7 +1872,7 @@ mod tests {
         let player = Player::with_decks(first, second, output(8_000));
         player.play(Audio::from_bytes(wav()).unwrap(), 60., 0.);
         old.by_ref().take(4_000).for_each(drop);
-        player.play(Audio(Box::new(tone(1000., 2))), 0., 1.);
+        player.play(Audio::of(Box::new(tone(1000., 2))), 0., 1.);
         assert_eq!(player.snapshot().song, None, "not the old song's");
         for _ in 0..100 {
             new.by_ref().take(10).for_each(drop);
@@ -1850,6 +1933,57 @@ mod tests {
         assert_eq!(kept(), [-3.]);
     }
 
+    #[test]
+    fn a_songs_place_stands_still_while_the_rest_of_it_is_waited_for() {
+        use crate::sources::arriving::{Incoming, tests::{fed, plain}};
+        // Ten seconds, of which the first three are here.
+        let bytes = {
+            let mut bytes = wav();
+            let sound = bytes[44..].repeat(5);
+            bytes.truncate(40);
+            bytes.extend((sound.len() as u32).to_le_bytes());
+            bytes[4..8].copy_from_slice(&(36 + sound.len() as u32).to_le_bytes());
+            bytes.extend(sound);
+            bytes
+        };
+        let (server, body) = fed();
+        let incoming = Incoming { body, length: None, part: None };
+        let song = Arriving::start(bytes[..44 + 48_000].to_vec(), incoming, None, 1 << 30, plain()).unwrap();
+        for speed in [1., 2.] {
+            let (player, mut heard) = playing_into_the_mixer(8_000);
+            player.set_speed(speed);
+            let mut listen = |secs: f32| heard.by_ref().take((secs * 16_000.) as usize).for_each(drop);
+            player.play(Audio::arriving(&song).unwrap(), 0., 0.);
+            listen(2. / speed);
+            assert!((player.position().as_secs_f32() - 2.).abs() < 0.1, "{:?}", player.position());
+            assert!(!player.waiting() && !player.broken_off());
+            listen(4. / speed);
+            // The decoder reads in larger steps than the last of what is here.
+            assert!((2.7..=3.).contains(&player.position().as_secs_f32()), "at {speed}: {:?}", player.position());
+            assert!(player.waiting() && !player.finished() && !player.broken_off());
+        }
+        // The rest comes, and it goes on by itself.
+        let (player, mut heard) = playing_into_the_mixer(8_000);
+        player.play(Audio::arriving(&song).unwrap(), 0., 0.);
+        heard.by_ref().take(5 * 16_000).for_each(drop);
+        assert!(player.waiting());
+        server.send(Some(bytes[44 + 48_000..].to_vec())).unwrap();
+        let mut silent = 0;
+        while player.waiting() {
+            heard.by_ref().take(160).for_each(drop);
+            silent += 1;
+            assert!(silent < 5_000, "it never goes on");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before = player.position();
+        heard.by_ref().take(16_000).for_each(drop);
+        assert!(((player.position() - before).as_secs_f32() - 1.).abs() < 0.1, "{before:?}, {:?}", player.position());
+        // A song that was there from the start is never waited for.
+        let (player, _heard) = playing_into_the_mixer(8_000);
+        player.play(Audio::from_bytes(wav()).unwrap(), 0., 0.);
+        assert!(!player.waiting());
+    }
+
     type Reader = rodio::source::UniformSourceIterator<rodio::queue::SourcesQueueOutput>;
 
     /// A deck's sound read as rodio's mixer reads it for a stereo output:
@@ -1871,7 +2005,7 @@ mod tests {
 
     fn audio(rate: u32, channels: u16, samples: Vec<f32>) -> Audio {
         let (channels, rate) = (NonZero::new(channels).unwrap(), NonZero::new(rate).unwrap());
-        Audio(Box::new(rodio::buffer::SamplesBuffer::new(channels, rate, samples)))
+        Audio::of(Box::new(rodio::buffer::SamplesBuffer::new(channels, rate, samples)))
     }
 
     /// A player on two decks made as `open` makes them, and the first deck's
@@ -2363,7 +2497,7 @@ mod tests {
             let (first, _sound) = rodio::Player::new();
             let (second, _silent) = rodio::Player::new();
             let player = Player::with_decks(first, second, output(rate));
-            assert_a_seek_keeps_the_sides(player.chain(Audio(Box::new(sides())), 0, 0., 1.));
+            assert_a_seek_keeps_the_sides(player.chain(Audio::of(Box::new(sides())), 0, 0., 1.));
             // Six channels whose mix is above nothing on the left and below it on the right.
             let surround = (0..2 * RATE).flat_map(|_| [0.5, -0.5, 0.1, 0., 0.2, -0.3]).collect();
             assert_a_seek_keeps_the_sides(player.chain(audio(RATE, 6, surround), 0, 0., 1.));
@@ -2557,7 +2691,7 @@ mod tests {
     fn songs_play_on_in_an_output_at_another_rate() {
         let system = System::default();
         let player = system.player();
-        let song = || Audio(Box::new(rodio::source::SineWave::new(1000.).take_duration(Duration::from_secs(6))));
+        let song = || Audio::of(Box::new(rodio::source::SineWave::new(1000.).take_duration(Duration::from_secs(6))));
         player.play(song(), 0., 0.);
         system.hear(48_000);
         system.over.store(48_000, Ordering::Relaxed);

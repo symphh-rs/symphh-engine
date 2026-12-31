@@ -13,6 +13,10 @@ This is everything the player does that needs no window, as a Rust library:
   peaks and shelves. It reads profiles made for Equalizer APO, and finds and
   fetches those for headphones from
   [AutoEq](https://github.com/jaakkopasanen/AutoEq) (by Jaakko Pasanen, MIT).
+- **Songs that play while they arrive.** A song from a server begins as soon
+  as its first second is here. Going to a place that has not come yet asks the
+  server for that part, and a download that breaks off is taken up where it
+  stopped.
 - **Streaming format.** A Subsonic or Jellyfin server can be asked for a
   smaller copy of a song, in Opus, AAC or MP3 at a chosen bitrate, in place of
   the song's own file.
@@ -67,7 +71,7 @@ symphh_engine::program::set_device("Phone");
 A desktop program needs neither of these two: the engine then uses the system's
 usual folders, with `symphh` under each.
 
-Three more things to know:
+Four more things to know:
 
 - On Android, `ndk-context` has to be initialised with the Java VM and the
   app's context before `Player::open()`, or opening the output panics. Android
@@ -80,6 +84,11 @@ Three more things to know:
 - A paused player goes on feeding its output silence. A phone should not:
   `Player::close_output()` closes it with everything loaded kept, and
   `reopen_output()` carries on.
+
+- A song from a server may still be arriving while it plays. When it stops
+  coming for good, `Player::broken_off()` says so once the listener has reached
+  that place: ask for the song again and go on from there. `Player::waiting()`
+  tells that it is silent because the rest is late.
 
 Sign-in tokens go to the system keychain on Linux, macOS and Windows, and to
 a file only the user can read where there is no keychain to use. A password

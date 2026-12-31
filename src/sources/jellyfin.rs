@@ -9,7 +9,6 @@ use super::{PlayReport, agent, parse_iso8601};
 use crate::library::{Locator, SourceArtist, Track};
 
 const PAGE: usize = 500;
-const MAX_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The `Authorization` header Jellyfin expects. `device_id` is the source id.
 fn auth_header(device_id: &str, token: Option<&str>) -> String {
@@ -150,8 +149,9 @@ impl Client {
         Ok(about.overview.as_deref().and_then(super::biography::clean))
     }
 
-    /// A song's audio: the original file, untranscoded, or the `copy` asked
-    /// for, which the server converts it to.
+    /// Ask for a song's audio: the original file, untranscoded, or the
+    /// `copy` asked for, which the server converts it to. This returns when
+    /// the reply begins.
     ///
     /// The copy is asked for from `universal`, the call by which a device
     /// says what it can play as it is (`container`), what the rest is to be
@@ -162,9 +162,9 @@ impl Client {
     /// Jellyfin server on 2026-12-30: Opus comes in Ogg, AAC raw, and MP3
     /// with a tag at its start that is not yet filled in, which `sources`
     /// mends.
-    pub fn download(&self, item_id: &str, copy: Option<super::Conversion>) -> Result<Vec<u8>> {
+    pub(crate) fn stream(&self, item_id: &str, copy: Option<super::Conversion>) -> Result<super::Incoming> {
         let Some(copy) = copy else {
-            return self.get(&format!("/Audio/{}/stream?static=true", encode(item_id)), MAX_STREAM_BYTES);
+            return self.audio(&format!("/Audio/{}/stream?static=true", encode(item_id)), true);
         };
         use super::Codec;
         // What the device plays as it is, and what the server is to convert into.
@@ -177,17 +177,24 @@ impl Client {
             Codec::Flac => ("flac", "flac", "flac"),
             Codec::Wav => ("wav", "wav", "pcm_s16le"),
         };
-        self.get(
-            &format!(
-                "/Audio/{}/universal?userId={}&deviceId={}&container={container}&transcodingContainer={into}\
-                 &transcodingProtocol=http&audioCodec={codec}&maxStreamingBitrate={}",
-                encode(item_id),
-                encode(&self.user_id),
-                encode(&self.device_id),
-                copy.kbps * 1000,
-            ),
-            MAX_STREAM_BYTES,
-        )
+        self.audio(&format!(
+            "/Audio/{}/universal?userId={}&deviceId={}&container={container}&transcodingContainer={into}\
+             &transcodingProtocol=http&audioCodec={codec}&maxStreamingBitrate={}",
+            encode(item_id),
+            encode(&self.user_id),
+            encode(&self.device_id),
+            copy.kbps * 1000,
+        ), false)
+    }
+
+    fn audio(&self, path_and_query: &str, own: bool) -> Result<super::Incoming> {
+        let (agent, base, auth) = (self.agent.clone(), self.base.clone(), self.auth.clone());
+        let url = format!("{base}{path_and_query}");
+        let ask = move |part: Option<&str>| {
+            let request = agent.get(&url).header("Authorization", &auth);
+            super::for_audio(request, own, part).call().map_err(|e| describe(&base, e))
+        };
+        Ok(super::incoming(ask(None)?, super::MAX_SONG_BYTES, ask))
     }
 
     /// Lyrics as LRC-style text (timed when the server has timings), or `None`.
@@ -389,6 +396,7 @@ fn parse_items(bytes: &[u8]) -> Result<Vec<Item>> {
 mod tests {
     use super::*;
     use crate::sources::StandIn;
+    use crate::sources::arriving::tests::{FileServer, all_of};
 
     fn client_of(base: &str) -> Client {
         Client {
@@ -401,6 +409,17 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_a_song_is_asked_for_with_the_sign_in() {
+        let server = FileServer::start(vec![7; 5000], true, None);
+        let reply = client_of(&server.base).stream("i1", None).unwrap();
+        assert!(reply.part.expect("parts")(4000..5000).unwrap().is_some());
+        let asked = server.asked();
+        assert_eq!(asked.len(), 2);
+        assert!(asked.iter().all(|request| request.contains("Token=\"tok\"")), "{asked:?}");
+        assert!(asked[1].contains("bytes=4000-4999"), "{}", asked[1]);
+    }
+
+    #[test]
     fn a_copy_is_asked_for_in_its_codec_and_bitrate() {
         use crate::sources::{Codec, Conversion};
         let server = StandIn::start(
@@ -409,7 +428,7 @@ mod tests {
         let client = client_of(&server.base);
         let copy = |codec, kbps| Some(Conversion { codec, kbps });
         for wanted in [None, copy(Codec::Opus, 160), copy(Codec::Aac, 224), copy(Codec::Mp3, 64)] {
-            assert_eq!(client.download("i 1", wanted).unwrap(), b"OggS", "{wanted:?}");
+            assert_eq!(all_of(client.stream("i 1", wanted).unwrap()), b"OggS", "{wanted:?}");
         }
         let asked = server.asked_for();
         // The song's own file, as before there were copies.
