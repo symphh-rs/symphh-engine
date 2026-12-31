@@ -313,7 +313,7 @@ impl Playback {
 
     /// Settings read from the file, with what is out of range brought into it.
     pub fn tidied(mut self) -> Self {
-        self.effects.resampling = self.effects.resampling.tidied();
+        self.effects = self.effects.tidied();
         self.levelling_preamp = Self::level(self.levelling_preamp);
         self.unlevelled_gain = Self::level(self.unlevelled_gain);
         self

@@ -6,10 +6,13 @@ This is everything the player does that needs no window, as a Rust library:
 
 - **Sources and the library.** Reading folders and servers, one library across
   them, search, covers, playlists a server keeps.
-- **The sound.** Decoding, a ten-band equaliser, volume levelling from
-  ReplayGain, crossfade, gapless playback, speed, a resampler, a limiter, and
-  the mix of surround songs down to stereo. Opus is played too, stereo, mono
-  and surround.
+- **The sound.** Decoding, an equaliser, volume levelling from ReplayGain,
+  crossfade, gapless playback, speed, a resampler, a limiter, and the mix of
+  surround songs down to stereo. Opus is played too, stereo, mono and surround.
+- **The equaliser.** Ten fixed bands, or up to forty that stand anywhere as
+  peaks and shelves. It reads profiles made for Equalizer APO, and finds and
+  fetches those for headphones from
+  [AutoEq](https://github.com/jaakkopasanen/AutoEq) (by Jaakko Pasanen, MIT).
 - **Streaming format.** A Subsonic or Jellyfin server can be asked for a
   smaller copy of a song, in Opus, AAC or MP3 at a chosen bitrate, in place of
   the song's own file.

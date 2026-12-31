@@ -33,9 +33,11 @@
 
 pub mod artist;
 pub mod audio_info;
+pub mod autoeq;
 pub mod channels;
 pub mod config;
 pub mod dictionary;
+pub mod equaliser;
 mod given;
 pub mod history;
 pub mod home;

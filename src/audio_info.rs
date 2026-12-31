@@ -5,7 +5,7 @@
 use crate::channels::{Plan, paired, plan};
 use crate::config::{Levelled, Levelling, Playback};
 use crate::library::Track;
-use crate::player::{EQ_BANDS, EQ_PRESETS, Snapshot, band_runs};
+use crate::player::{EQ_PRESETS, Snapshot};
 use crate::resample::Quality;
 use crate::sources::{Arrived, Codec};
 
@@ -104,7 +104,7 @@ pub fn report(facts: &Facts) -> Report {
 
     let gain = if playback.levelling == Levelling::Off { 0. } else { levelled.db };
     // On with no band running a filter, it changes nothing.
-    let equalising = effects.eq_on && EQ_BANDS.iter().zip(effects.eq).any(|(hz, gain)| band_runs(*hz, gain, song_rate));
+    let equalising = !effects.running(song_rate).is_empty();
     let preamp = effects.preamp != 0.;
     // Balance and Mono act on the left and right a song ends up as, and a mono
     // song is one sound already. A song of unknown channels counts as touched.
@@ -185,9 +185,11 @@ pub fn report(facts: &Facts) -> Report {
         }
     };
     let equaliser = if !effects.eq_on {
-        OFF
+        OFF.into()
+    } else if effects.parametric {
+        format!("Parametric{DOT}{}", crate::words::plural(effects.bands.len(), "band"))
     } else {
-        EQ_PRESETS.iter().find(|(_, gains)| *gains == effects.eq).map_or("Custom", |(name, _)| name)
+        EQ_PRESETS.iter().find(|(_, gains)| *gains == effects.eq).map_or("Custom", |(name, _)| name).to_string()
     };
     // Names what is switched on, whether or not it touches this song.
     let others: Vec<String> = [
@@ -222,7 +224,7 @@ pub fn report(facts: &Facts) -> Report {
         hint: None,
         lines: vec![
             Line { name: "Levelling", value: levelling, dim: gain == 0. },
-            Line { name: "Equaliser", value: equaliser.into(), dim: !equalising },
+            Line { name: "Equaliser", value: equaliser, dim: !equalising },
             Line { name: "Pre-amp", value: decibels(effects.preamp), dim: !preamp },
             Line {
                 name: "Balance, mono, speed",
@@ -366,6 +368,7 @@ fn thousands(number: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::equaliser::Band;
     use crate::library::Locator;
     use crate::player::Output;
 
@@ -810,6 +813,19 @@ mod tests {
         // Too small a gain to run a filter.
         case.playback.effects.eq[9] = 0.05;
         assert!(!case.report().changed.contains(&"equaliser"));
+    }
+
+    #[test]
+    fn bands_of_ones_own_are_counted() {
+        let mut case = untouched();
+        case.playback.effects.eq_on = true;
+        case.playback.effects.parametric = true;
+        case.playback.effects.bands = vec![Band::peak(80., 3., 1.), Band::default()];
+        let report = case.report();
+        assert!(report.changed.contains(&"equaliser"));
+        assert_eq!(says(&report.stages[1], "Equaliser"), lit("Parametric · 2 bands"));
+        case.playback.effects.bands.remove(0);
+        assert!(!case.report().changed.contains(&"equaliser"), "the other one is at nothing");
     }
 
     #[test]

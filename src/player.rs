@@ -27,6 +27,7 @@ use rodio::{DeviceSinkBuilder, DeviceSinkError, DeviceTrait as _, MixerDeviceSin
 use serde::{Deserialize, Serialize};
 
 use crate::channels::{Fit, Surround, carrying};
+use crate::equaliser::{Band, Biquad};
 use crate::limiter::{Held, Limit};
 use crate::resample::{Layout, Resample, Resampling};
 
@@ -56,6 +57,10 @@ pub struct Effects {
     pub eq_on: bool,
     /// Decibels per band, in `EQ_BANDS` order.
     pub eq: [f32; 10],
+    /// `bands` are the equaliser, in place of the ten in `eq`.
+    pub parametric: bool,
+    /// Bands with places and widths of their own (see `equaliser`).
+    pub bands: Vec<Band>,
     /// Overall gain in decibels, applied whether or not the equaliser is on.
     pub preamp: f32,
     /// -1.0 (all left) to 1.0 (all right).
@@ -73,12 +78,23 @@ impl Default for Effects {
         Self {
             eq_on: false,
             eq: [0.; 10],
+            parametric: false,
+            bands: Vec::new(),
             preamp: 0.,
             balance: 0.,
             mono: false,
             resampling: Resampling::default(),
             surround: Surround::default(),
         }
+    }
+}
+
+impl Effects {
+    /// Settings with what is out of range brought into it.
+    pub fn tidied(mut self) -> Self {
+        self.resampling = self.resampling.tidied();
+        self.bands.iter_mut().for_each(|band| *band = band.tidied());
+        self
     }
 }
 
@@ -92,36 +108,6 @@ pub fn band_runs(hz: f32, gain: f32, rate: Option<u32>) -> bool {
     gain.abs() > 0.05 && rate.is_none_or(|rate| hz < rate as f32 * 0.45)
 }
 
-/// One peaking filter of the equaliser.
-#[derive(Clone, Copy, Default)]
-struct Biquad {
-    b: [f32; 3],
-    a: [f32; 2],
-    z: [f32; 2],
-}
-
-impl Biquad {
-    /// A bell-shaped boost or cut of `gain` decibels around `hz`, about an octave wide.
-    fn peaking(hz: f32, gain: f32, rate: f32) -> Self {
-        let amount = 10f32.powf(gain / 40.);
-        let w = 2. * std::f32::consts::PI * hz / rate;
-        let alpha = w.sin() / (2. * 1.41);
-        let a0 = 1. + alpha / amount;
-        Self {
-            b: [(1. + alpha * amount) / a0, -2. * w.cos() / a0, (1. - alpha * amount) / a0],
-            a: [-2. * w.cos() / a0, (1. - alpha / amount) / a0],
-            z: [0.; 2],
-        }
-    }
-
-    fn run(&mut self, x: f32) -> f32 {
-        let y = self.b[0] * x + self.z[0];
-        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
-        self.z[1] = self.b[2] * x - self.a[1] * y;
-        y
-    }
-}
-
 /// The effects every playing source reads, with a counter that says when they changed.
 #[derive(Default)]
 pub struct Shared {
@@ -132,7 +118,7 @@ pub struct Shared {
 impl Shared {
     pub(crate) fn set(&self, effects: &Effects) {
         if let Ok(mut current) = self.effects.lock() {
-            *current = Effects { resampling: effects.resampling.tidied(), ..effects.clone() };
+            *current = effects.clone().tidied();
         }
         self.version.fetch_add(1, Ordering::Relaxed);
     }
@@ -207,8 +193,9 @@ struct Dsp<S> {
     effects: Effects,
     /// The stream layout the filters were built for.
     layout: (u16, u32),
-    /// Per channel, the active band filters.
-    filters: Vec<Vec<Biquad>>,
+    /// Per channel, the filters of the bands that run, each with the band's
+    /// place in the equaliser.
+    filters: Vec<Vec<(usize, Biquad)>>,
     /// One processed frame waiting to be handed out, and how much of it has been.
     frame: Vec<f32>,
     given: usize,
@@ -236,17 +223,18 @@ impl<S: rodio::Source> Dsp<S> {
 
     fn rebuild_filters(&mut self) {
         let (channels, rate) = self.layout;
-        let bands: Vec<Biquad> = if self.effects.eq_on {
-            EQ_BANDS
-                .iter()
-                .zip(self.effects.eq)
-                .filter(|(hz, gain)| band_runs(**hz, *gain, Some(rate)))
-                .map(|(hz, gain)| Biquad::peaking(*hz, gain, rate as f32))
-                .collect()
-        } else {
-            Vec::new()
+        let bands = self.effects.running(Some(rate));
+        let before = std::mem::take(&mut self.filters);
+        let of_channel = |channel: usize| {
+            let was = before.get(channel).map_or(&[][..], Vec::as_slice);
+            let filter = |&(place, band): &(usize, Band)| {
+                let new = Biquad::new(band, rate as f32);
+                let old = was.iter().find(|(at, _)| *at == place);
+                (place, old.map_or(new, |(_, old)| new.after(old)))
+            };
+            bands.iter().map(filter).collect()
         };
-        self.filters = vec![bands; channels as usize];
+        self.filters = (0..channels as usize).map(of_channel).collect();
     }
 
     /// Read and process the next frame (one sample per channel). False at the end.
@@ -266,7 +254,10 @@ impl<S: rodio::Source> Dsp<S> {
         // Pick up changed settings; never wait for the UI thread to finish writing them.
         let mut rebuild = (channels, rate) != self.layout;
         if let Some(effects) = self.shared.newer(&mut self.seen) {
-            rebuild |= effects.eq_on != self.effects.eq_on || effects.eq != self.effects.eq;
+            rebuild |= effects.eq_on != self.effects.eq_on
+                || effects.eq != self.effects.eq
+                || effects.parametric != self.effects.parametric
+                || effects.bands != self.effects.bands;
             self.effects = effects;
         }
         if rebuild {
@@ -292,8 +283,9 @@ impl<S: rodio::Source> Dsp<S> {
         let gain = self.level * db(self.effects.preamp);
         for (sample, bands) in self.frame.iter_mut().zip(&mut self.filters) {
             *sample *= gain;
-            for band in bands {
-                *sample = band.run(*sample);
+            if !bands.is_empty() {
+                let through = bands.iter_mut().fold(f64::from(*sample), |sound, (_, band)| band.run(sound));
+                *sample = through as f32;
             }
         }
         true
@@ -340,7 +332,7 @@ impl<S: rodio::Source> rodio::Source for Dsp<S> {
         // `given` stays, so that the next sample is for the channel whose turn it is.
         self.frame.clear();
         for bands in &mut self.filters {
-            bands.iter_mut().for_each(|band| band.z = [0.; 2]);
+            bands.iter_mut().for_each(|(_, band)| band.forget());
         }
         Ok(())
     }
@@ -1310,6 +1302,7 @@ fn decode(bytes: Vec<u8>) -> Result<rodio::Decoder<Cursor<Vec<u8>>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::equaliser::Shape;
     use rodio::Source as _;
     use std::num::NonZero;
 
@@ -1619,6 +1612,16 @@ mod tests {
         // Switched off, the same curve does nothing.
         let off = Effects { eq_on: false, ..boosted };
         assert!((peak(&process(1000., 1, off, 0.)) / 0.2 - 1.).abs() < 0.01);
+    }
+
+    #[test]
+    fn bands_of_ones_own_take_the_place_of_the_ten() {
+        let shelf = Band { shape: Shape::LowShelf, hz: 200., gain: -6.02, q: 0.7 };
+        let effects = Effects { eq_on: true, eq: [12.; 10], parametric: true, bands: vec![shelf], ..Effects::default() };
+        let low = peak(&process(60., 1, effects.clone(), 0.)) / 0.2;
+        assert!((0.48..0.53).contains(&low), "60 Hz gain {low}");
+        let high = peak(&process(5000., 2, effects, 0.)) / 0.2;
+        assert!((0.99..1.01).contains(&high), "5 kHz gain {high}");
     }
 
     #[test]
