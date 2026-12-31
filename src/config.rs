@@ -259,8 +259,10 @@ pub struct Playback {
     pub crossfade_on_skip: bool,
     /// With crossfade off, join tracks with no gap.
     pub gapless: bool,
-    /// 1.0 is normal speed. Pitch moves with it.
+    /// 1.0 is normal speed.
     pub speed: f32,
+    /// Keep the pitch at any speed. Off, it moves with the speed.
+    pub keep_pitch: bool,
     /// Fade briefly when pausing and resuming instead of cutting.
     pub fade_on_pause: bool,
     pub repeat: Repeat,
@@ -279,6 +281,7 @@ impl Default for Playback {
             crossfade_on_skip: false,
             gapless: true,
             speed: 1.,
+            keep_pitch: true,
             fade_on_pause: true,
             repeat: Repeat::Off,
             seek_step: 5,
@@ -1198,6 +1201,7 @@ mod tests {
         assert_eq!((playback.levelling_preamp, playback.unlevelled_gain), (0., 0.));
         assert_eq!(playback.effects.resampling, crate::resample::Resampling::default());
         assert_eq!(playback.effects.surround, crate::channels::Surround::default());
+        assert!(playback.keep_pitch);
     }
 
     #[test]
@@ -1207,6 +1211,7 @@ mod tests {
             levelling_preamp: 3.,
             crossfade: 4.,
             speed: 1.25,
+            keep_pitch: false,
             gapless: false,
             repeat: Repeat::All,
             seek_step: 30,

@@ -8,6 +8,7 @@ use crate::library::Track;
 use crate::player::{EQ_PRESETS, Snapshot};
 use crate::resample::Quality;
 use crate::sources::{Arrived, Codec};
+use crate::stretch::TURNED_DOWN;
 
 /// What the Processing and Volume stages work in.
 const FLOAT: &str = "32-bit float";
@@ -198,7 +199,12 @@ pub fn report(facts: &Facts) -> Report {
             format!("{side} {}", percent(effects.balance.abs()))
         }),
         effects.mono.then(|| "Mono".into()),
-        speed.then(|| format!("{:.2}×", playback.speed)),
+        speed.then(|| {
+            match playback.keep_pitch && snapshot.can_keep_pitch {
+                true => format!("{:.2}×, pitch kept, −{TURNED_DOWN} dB", playback.speed),
+                false => format!("{:.2}×, pitch moves", playback.speed),
+            }
+        }),
     ]
     .into_iter()
     .flatten()
@@ -509,7 +515,7 @@ mod tests {
             playback,
             levelled: Levelled { db: -6.5, data: true },
             volume: 0.8,
-            snapshot: Snapshot { song: Some((44_100, 2)), held_db: 0., output },
+            snapshot: Snapshot { song: Some((44_100, 2)), held_db: 0., can_keep_pitch: true, output },
             converted: None,
         }
     }
@@ -621,8 +627,15 @@ mod tests {
         case.playback.effects.mono = true;
         case.playback.speed = 1.25;
         let report = case.report();
-        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Mono · 1.25×"));
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Mono · 1.25×, pitch kept, −3 dB"));
         assert!(report.changed.contains(&"mono") && report.changed.contains(&"speed"));
+        // Switched off, and where the output's sound cannot be stretched.
+        case.playback.keep_pitch = false;
+        assert_eq!(says(&case.report().stages[1], "Balance, mono, speed"), lit("Mono · 1.25×, pitch moves"));
+        case.playback.keep_pitch = true;
+        case.snapshot.can_keep_pitch = false;
+        assert_eq!(says(&case.report().stages[1], "Balance, mono, speed"), lit("Mono · 1.25×, pitch moves"));
+        case.snapshot.can_keep_pitch = true;
         assert!(!report.changed.contains(&"balance"));
 
         let mut case = base();
@@ -759,7 +772,7 @@ mod tests {
         case.playback.effects.balance = 0.;
         case.playback.speed = 1.25;
         let report = case.report();
-        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Mono · 1.25×"));
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Mono · 1.25×, pitch kept, −3 dB"));
         assert_eq!(report.changed, ["speed"]);
 
         // The mix of a surround song has a left and a right for both.

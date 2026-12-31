@@ -1,6 +1,6 @@
 [package]
 name = "symphh-engine"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "The engine of sympHH: music sources, the library, lyrics and the sound, with no window"
 license = "GPL-3.0-only"
@@ -34,6 +34,10 @@ rubato = { version = "5.2", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+# Plays songs faster or slower at their own pitch (see src/stretch.rs). This
+# version and no other: it changes much from one to the next, and what
+# src/stretch.rs says of its sound and its timing was measured with this one.
+timestretch = { version = "=0.17.0", default-features = false }
 unicode-normalization = "0.1"
 ureq = "3.6.0"
 # Unpacks a downloaded dictionary. Deflate only, in Rust, which is all those use.
@@ -62,3 +66,11 @@ symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
 # Opus is on the list (see vendor/README.md). rodio reads that list and no
 # other.
 symphonia = { path = "vendor/symphonia" }
+
+# Unoptimised, stretching costs more time than the sound lasts.
+[profile.dev.package.timestretch]
+opt-level = 3
+[profile.dev.package.timestretch-core]
+opt-level = 3
+[profile.dev.package.rustfft]
+opt-level = 3

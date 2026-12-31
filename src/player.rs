@@ -2,10 +2,12 @@
 //!
 //! Sound goes decoder (on a thread of its own while the song is still
 //! arriving, see `ahead`) → `Dsp` (levelling, equaliser) → `Resample` (to the
-//! output's rate) → `Fit` (to the output's channels; balance, mono) → `Limit`
-//! (nothing over full volume) → `Faded` (the deck's fade) → `Tap` (copy for
-//! the visualiser) → one of two decks → the output device.
-//! rodio is so handed sound it has nothing to convert at normal speed.
+//! output's rate) → `Fit` (to the output's channels; balance, mono) →
+//! `Stretch` (another speed at the same pitch) → `Limit` (nothing over full
+//! volume) → `Faded` (the deck's fade) → `Tap` (copy for the visualiser) →
+//! one of two decks → the output device.
+//! rodio is so handed sound it has nothing to convert, but for a speed that
+//! moves the pitch: that one is rodio's own.
 //! Two decks let one track fade out while the next fades in. The device
 //! stream lives on its own thread (it is not `Send` on every platform); the
 //! deck handles are used from the UI thread. That thread can open the output
@@ -33,6 +35,7 @@ use crate::equaliser::{Band, Biquad};
 use crate::limiter::{Held, Limit};
 use crate::resample::{Layout, Resample, Resampling};
 use crate::sources::{Arriving, Codec, sniff};
+use crate::stretch::{FASTEST, SLOWEST, Stretch, Tempo, can_keep};
 
 /// Centre frequencies of the equaliser's ten bands, an octave apart.
 pub const EQ_BANDS: [f32; 10] = [31., 62., 125., 250., 500., 1000., 2000., 4000., 8000., 16000.];
@@ -671,6 +674,9 @@ pub struct Snapshot {
     /// The most the sounding song's limiter has held back within the last
     /// second, in decibels; 0.0 while paused.
     pub held_db: f32,
+    /// Whether songs can keep their pitch at another speed. That depends on
+    /// the output they are made for, which is the one the player began with.
+    pub can_keep_pitch: bool,
     pub output: Output,
 }
 
@@ -881,15 +887,6 @@ struct Deck {
     fade: Arc<Fade>,
 }
 
-/// A place in a song, and what its deck read there.
-#[derive(Clone, Copy)]
-struct Mark {
-    /// The song's number, as `Recent::owner` has it.
-    song: u64,
-    at: Duration,
-    read: Duration,
-}
-
 /// Take back the decks' sounds from an output that has been closed. False when
 /// it kept one: those that did come back wait here for the next try.
 fn take_back(sounds: &mut [Option<Sound>; 2], returned: &Receiver<(usize, Sound)>) -> bool {
@@ -985,12 +982,12 @@ pub struct Player {
     gains: RefCell<Vec<(u64, Arc<Gain>)>>,
     /// The songs that may have to be waited for, by their numbers.
     waits: RefCell<Vec<(u64, Arc<Wait>)>>,
+    /// Each song's speed and place, by its number. A song keeps them after
+    /// its end, until the next is made ready.
+    tempos: RefCell<Vec<(u64, Arc<Tempo>)>>,
+    /// The speed that is asked for, and whether songs keep their pitch at it.
     speed: Cell<f32>,
-    /// Where the last seek in a song went, and what its deck was given for it.
-    sought: Cell<Option<Mark>>,
-    /// Where a song was when the speed last changed. Its deck takes a new
-    /// speed a moment later, and reads by the old one until then.
-    turned: Cell<Option<Mark>>,
+    keep_pitch: Cell<bool>,
     output: RefCell<Output>,
     /// The rate and channels songs are made ready in: those of the first
     /// output. They stay when another is opened, as a deck's songs must all be
@@ -1098,9 +1095,9 @@ impl Player {
             current: Cell::new(0),
             gains: RefCell::default(),
             waits: RefCell::default(),
+            tempos: RefCell::default(),
             speed: Cell::new(1.),
-            sought: Cell::new(None),
-            turned: Cell::new(None),
+            keep_pitch: Cell::new(true),
             layout: (output.rate, output.channels),
             output: RefCell::new(output),
             moved: Arc::default(),
@@ -1125,13 +1122,18 @@ impl Player {
         gains.push((self.started.get(), gain.clone()));
         let mut waits = self.waits.borrow_mut();
         waits.retain(|(_, wait)| Arc::strong_count(wait) > 1);
-        waits.extend(audio.wait.map(|wait| (self.started.get(), wait)));
+        waits.extend(audio.wait.clone().map(|wait| (self.started.get(), wait)));
         let processed = Dsp::new(audio.sound, self.shared.clone(), gain);
         let (rate, channels) = self.layout;
+        let tempo = Arc::new(Tempo::new(rate, channels, self.speeds().0));
+        let mut tempos = self.tempos.borrow_mut();
+        tempos.retain(|(_, tempo)| Arc::strong_count(tempo) > 1);
+        tempos.push((self.started.get(), tempo.clone()));
         let resampled = Resample::new(processed, rate, self.shared.clone(), layout.clone());
         let channels = rodio::ChannelCount::new(channels).unwrap_or(rodio::ChannelCount::MIN);
         let fitted = Fit::new(resampled, channels, self.shared.clone());
-        let limited = Limit::new(fitted, held.clone());
+        let stretched = Stretch::new(fitted, tempo, audio.wait);
+        let limited = Limit::new(stretched, held.clone());
         Tap {
             source: Faded::new(limited, self.decks[deck].fade.clone(), start_level),
             recent: self.recent.clone(),
@@ -1195,8 +1197,9 @@ impl Player {
     }
 
     /// Change what the processing stage does. The resampler has read a little
-    /// ahead, so it is heard some 25 ms later; a change to the resampler
-    /// itself waits until its new filter has been worked out.
+    /// ahead, so it is heard some 25 ms later, and up to 0.2 s later at another
+    /// speed that keeps the pitch. A change to the resampler itself waits until
+    /// its new filter has been worked out.
     pub fn set_effects(&self, effects: &Effects) {
         self.shared.set(effects);
     }
@@ -1241,7 +1244,8 @@ impl Player {
             Some((_, layout, held)) => (layout.get(), if self.deck().player.is_paused() { 0. } else { held.db() }),
             None => (None, 0.),
         };
-        Snapshot { song, held_db, output: self.output.borrow().clone() }
+        let (rate, channels) = self.layout;
+        Snapshot { song, held_db, can_keep_pitch: can_keep(rate, channels), output: self.output.borrow().clone() }
     }
 
     /// The sounding song's own sample rate, before it is converted.
@@ -1273,6 +1277,7 @@ impl Player {
             deck.player.stop();
         }
         self.retiring.set(None);
+        self.tempos.borrow_mut().clear();
     }
 
     /// True once the current track has played to its end (or nothing is loaded).
@@ -1308,47 +1313,13 @@ impl Player {
         self.wait().is_some_and(|wait| wait.broken())
     }
 
-    /// How far into the track playback is.
+    /// How far into the track playback is. Zero until a new track's first
+    /// sound, unless it has been sought in before that.
     pub fn position(&self) -> Duration {
-        self.place().map_or(Duration::ZERO, |now| now.at)
-    }
-
-    /// Where the current deck's song is, and what the deck reads for it:
-    /// `None` until a new track's first sound, while the deck still tells
-    /// where the one before it was.
-    ///
-    /// The deck counts in played time, which runs faster or slower than the
-    /// track when the speed is not 1. What it has counted since its last seek
-    /// (or since the song began, where there was none) it reads at the present
-    /// speed, all of it, whatever the speed was meanwhile. What the seek set
-    /// it to is not counted but kept as it was given.
-    ///
-    /// That is rodio's `TrackPosition` fed with the spans `Resample` tells
-    /// of. It does set aside the first block or two after a seek at the speed
-    /// they were played at, so a later change of speed leaves the place out by
-    /// that much times the change: some 20 ms at twice the speed.
-    fn place(&self) -> Option<Mark> {
-        let read = self.deck().player.get_pos();
-        let song = self.recent.lock().map_or(self.current.get(), |recent| recent.owner);
-        if song < self.current.get() {
-            return None;
-        }
-        if let Some(then) = self.turned.get().filter(|then| then.song == song) {
-            // The deck has not read again since, so not at the new speed.
-            if then.read == read {
-                return Some(then);
-            }
-            self.turned.set(None);
-        }
-        // A song joined to the one before it has taken the deck over unsought.
-        let (at, given) = match self.sought.get().filter(|sought| sought.song == song) {
-            Some(sought) => (sought.at, sought.read),
-            None => (Duration::ZERO, Duration::ZERO),
-        };
-        // The silence while a song was waited for is no part of it.
-        let silent = self.wait_of(song).map_or(Duration::ZERO, |wait| wait.silent());
-        let played = read.saturating_sub(given).mul_f32(self.speed.get()).saturating_sub(silent);
-        Some(Mark { song, at: at + played, read })
+        // Until a new song's first sound, it is the one last told to play.
+        let song = self.recent.lock().map_or(self.current.get(), |recent| recent.owner.max(self.current.get()));
+        let tempos = self.tempos.borrow();
+        tempos.iter().find(|(id, _)| *id == song).map_or(Duration::ZERO, |(_, tempo)| tempo.place())
     }
 
     /// Jump to a point in the track. Refused with nothing loaded: the deck
@@ -1357,14 +1328,10 @@ impl Player {
         if self.finished() {
             return Err(anyhow!("Nothing is loaded to seek in"));
         }
-        // The deck takes the present speed before it seeks.
-        let read = to.div_f32(self.speed.get());
-        self.deck().player.try_seek(read).map_err(|e| anyhow!("Can't seek in this track: {e}"))?;
-        // Until a new track's first sound, it is the one last told to play.
-        let song = self.recent.lock().map_or(self.current.get(), |recent| recent.owner.max(self.current.get()));
-        self.sought.set(Some(Mark { song, at: to, read }));
-        self.turned.set(None);
-        Ok(())
+        // The deck counts in played time by its own speed, which it takes
+        // before it seeks.
+        let read = to.div_f32(self.speeds().1);
+        self.deck().player.try_seek(read).map_err(|e| anyhow!("Can't seek in this track: {e}"))
     }
 
     /// 0.0..=1.0
@@ -1374,17 +1341,31 @@ impl Player {
         }
     }
 
-    /// Playback speed, 1.0 being normal. Pitch moves with it.
-    pub fn set_speed(&self, speed: f32) {
-        let speed = speed.clamp(0.25, 4.);
-        if speed != self.speed.get() {
-            // Where the song is by the speed its deck still reads at. A change
-            // the deck has yet to take gives the place it was made at.
-            self.turned.set(self.place());
+    /// Playback speed, 1.0 being normal. With `keep_pitch` only the tempo
+    /// changes, and at any speed but 1.0 the sound is 3 dB quieter (see
+    /// `stretch`); without it the pitch moves along, as on a tape. It does so
+    /// in any case where the output's sound cannot be stretched (see
+    /// `stretch::can_keep`).
+    pub fn set_speed(&self, speed: f32, keep_pitch: bool) {
+        self.speed.set(speed.clamp(SLOWEST, FASTEST));
+        self.keep_pitch.set(keep_pitch);
+        let (stretched, turned) = self.speeds();
+        // A song that has ended is only kept for its place.
+        for (_, tempo) in self.tempos.borrow().iter().filter(|(_, tempo)| Arc::strong_count(tempo) > 1) {
+            tempo.set_speed(stretched);
         }
-        self.speed.set(speed);
         for deck in &self.decks {
-            deck.player.set_speed(speed);
+            deck.player.set_speed(turned);
+        }
+    }
+
+    /// The speed songs are stretched to, and the one their deck then plays
+    /// them at. One of the two is 1.0.
+    fn speeds(&self) -> (f32, f32) {
+        let (rate, channels) = self.layout;
+        match self.keep_pitch.get() && can_keep(rate, channels) {
+            true => (self.speed.get(), 1.),
+            false => (1., self.speed.get()),
         }
     }
 }
@@ -1849,7 +1830,11 @@ mod tests {
         let (first, mut sound) = rodio::Player::new();
         let (second, _silent) = rodio::Player::new();
         let player = Player::with_decks(first, second, output(48_000));
-        assert_eq!(player.snapshot(), Snapshot { song: None, held_db: 0., output: output(48_000) });
+        assert_eq!(player.snapshot(), Snapshot { song: None, held_db: 0., can_keep_pitch: true, output: output(48_000) });
+        // Songs are made for the output the player began with, also when it plays into another one later.
+        player.output.replace(Output { channels: 6, ..output(48_000) });
+        assert!(player.snapshot().can_keep_pitch);
+        player.output.replace(output(48_000));
         player.play(Audio::from_bytes(wav()).unwrap(), 0., 0.);
         assert_eq!(player.song_rate(), None, "not before it sounds");
         // One second, on both of the output's channels.
@@ -1974,7 +1959,7 @@ mod tests {
         let song = Arriving::start(bytes[..44 + 48_000].to_vec(), incoming, None, 1 << 30, plain(), None).unwrap();
         for speed in [1., 2.] {
             let (player, mut heard) = playing_into_the_mixer(8_000);
-            player.set_speed(speed);
+            player.set_speed(speed, false);
             let mut listen = |secs: f32| heard.by_ref().take((secs * 16_000.) as usize).for_each(drop);
             player.play(Audio::arriving(&song).unwrap(), 0., 0.);
             listen(2. / speed);
@@ -2231,16 +2216,20 @@ mod tests {
 
     #[test]
     fn the_position_survives_a_change_of_speed() {
-        let (first, sound) = rodio::Player::new();
-        let (second, _silent) = rodio::Player::new();
-        let player = Player::with_decks(first, second, output(48_000));
-        player.play(audio(48_000, 2, noise(2, 48_000 * 6)), 0., 0.);
-        let mut heard = as_the_mixer(sound, 48_000);
-        heard.by_ref().take(2 * 48_000 * 2).for_each(drop);
-        assert!((player.position().as_secs_f32() - 2.).abs() < 0.05, "{:?}", player.position());
-        player.set_speed(2.);
-        heard.by_ref().take(48_000 * 2).for_each(drop);
-        assert!((player.position().as_secs_f32() - 4.).abs() < 0.05, "{:?}", player.position());
+        for keep in [true, false] {
+            let (first, sound) = rodio::Player::new();
+            let (second, _silent) = rodio::Player::new();
+            let player = Player::with_decks(first, second, output(48_000));
+            player.play(audio(48_000, 2, noise(2, 48_000 * 6)), 0., 0.);
+            let mut heard = as_the_mixer(sound, 48_000);
+            heard.by_ref().take(2 * 48_000 * 2).for_each(drop);
+            assert!((player.position().as_secs_f32() - 2.).abs() < 0.05, "{:?}", player.position());
+            player.set_speed(2., keep);
+            // Where the pitch is kept, the new speed sets in 50 ms later.
+            let after = if keep { 50_400 } else { 48_000 };
+            heard.by_ref().take(after * 2).for_each(drop);
+            assert!((player.position().as_secs_f32() - 4.).abs() < 0.05, "{:?}", player.position());
+        }
     }
 
     /// A deck playing this many seconds of noise at `rate`, and its sound as
@@ -2285,64 +2274,72 @@ mod tests {
 
     #[test]
     fn a_seek_keeps_its_place_when_the_speed_changes_after_it() {
-        // Passed through at its own rate, and converted.
-        for rate in [48_000, 44_100] {
-            let (player, mut heard) = a_song_playing(rate, 16);
-            hear(&mut heard, 1.);
-            seek(&player, &mut heard, 10);
-            player.set_speed(2.);
-            // A second of the output is two of the song.
-            hear(&mut heard, 1.);
-            assert_at(&player, 12., 0.1);
+        for keep in [true, false] {
+            // Passed through at its own rate, and converted.
+            for rate in [48_000, 44_100] {
+                let (player, mut heard) = a_song_playing(rate, 16);
+                hear(&mut heard, 1.);
+                seek(&player, &mut heard, 10);
+                player.set_speed(2., keep);
+                // A second of the output is two of the song.
+                hear(&mut heard, 1.);
+                assert_at(&player, 12., 0.1);
+            }
         }
     }
 
     #[test]
     fn a_seek_at_another_speed_keeps_its_place() {
-        let (player, mut heard) = a_song_playing(48_000, 16);
-        hear(&mut heard, 1.);
-        player.set_speed(2.);
-        seek(&player, &mut heard, 10);
-        hear(&mut heard, 1.);
-        assert_at(&player, 12., 0.1);
-        // And when the speed goes back to what it was before the seek.
-        player.set_speed(1.);
-        hear(&mut heard, 1.);
-        assert_at(&player, 13., 0.1);
+        for keep in [true, false] {
+            let (player, mut heard) = a_song_playing(48_000, 16);
+            hear(&mut heard, 1.);
+            player.set_speed(2., keep);
+            seek(&player, &mut heard, 10);
+            hear(&mut heard, 1.);
+            assert_at(&player, 12., 0.1);
+            // And when the speed goes back to what it was before the seek.
+            player.set_speed(1., keep);
+            hear(&mut heard, 1.);
+            assert_at(&player, 13., 0.1);
+        }
     }
 
     #[test]
     fn a_seek_keeps_its_place_when_the_speed_goes_there_and_back() {
-        let (player, mut heard) = a_song_playing(48_000, 16);
-        hear(&mut heard, 1.);
-        seek(&player, &mut heard, 10);
-        player.set_speed(2.);
-        player.set_speed(1.);
-        hear(&mut heard, 1.);
-        assert_at(&player, 11., 0.1);
+        for keep in [true, false] {
+            let (player, mut heard) = a_song_playing(48_000, 16);
+            hear(&mut heard, 1.);
+            seek(&player, &mut heard, 10);
+            player.set_speed(2., keep);
+            player.set_speed(1., keep);
+            hear(&mut heard, 1.);
+            assert_at(&player, 11., 0.1);
+        }
     }
 
     #[test]
     fn a_seek_after_changes_of_speed_lands_where_it_was_asked_to() {
-        for rate in [48_000, 44_100] {
-            let (player, mut heard) = a_song_playing(rate, 16);
-            for speed in [2., 0.5, 1.5] {
-                player.set_speed(speed);
-                hear(&mut heard, 0.5);
+        for keep in [true, false] {
+            for rate in [48_000, 44_100] {
+                let (player, mut heard) = a_song_playing(rate, 16);
+                for speed in [2., 0.5, 1.5] {
+                    player.set_speed(speed, keep);
+                    hear(&mut heard, 0.5);
+                }
+                assert_at(&player, 2., 0.1);
+                seek(&player, &mut heard, 10);
+                assert_at(&player, 10., 0.05);
+                hear(&mut heard, 1.);
+                assert_at(&player, 11.5, 0.1);
+                // Back, too, and once more at another speed.
+                seek(&player, &mut heard, 3);
+                assert_at(&player, 3., 0.05);
+                player.set_speed(0.5, keep);
+                seek(&player, &mut heard, 12);
+                assert_at(&player, 12., 0.05);
+                hear(&mut heard, 1.);
+                assert_at(&player, 12.5, 0.1);
             }
-            assert_at(&player, 2., 0.1);
-            seek(&player, &mut heard, 10);
-            assert_at(&player, 10., 0.05);
-            hear(&mut heard, 1.);
-            assert_at(&player, 11.5, 0.1);
-            // Back, too, and once more at another speed.
-            seek(&player, &mut heard, 3);
-            assert_at(&player, 3., 0.05);
-            player.set_speed(0.5);
-            seek(&player, &mut heard, 12);
-            assert_at(&player, 12., 0.05);
-            hear(&mut heard, 1.);
-            assert_at(&player, 12.5, 0.1);
         }
     }
 
@@ -2350,68 +2347,74 @@ mod tests {
     /// did until then.
     #[test]
     fn the_position_stays_where_it_is_as_the_speed_changes() {
-        let (player, mut heard) = a_song_playing(48_000, 16);
-        hear(&mut heard, 2.);
-        for (speed, after) in [(2., 4.), (0.5, 4.5), (1., 5.5)] {
+        for keep in [true, false] {
+            let (player, mut heard) = a_song_playing(48_000, 16);
+            hear(&mut heard, 2.);
+            for (speed, after) in [(2., 4.), (0.5, 4.5), (1., 5.5)] {
+                let before = player.position();
+                player.set_speed(speed, keep);
+                assert_eq!(player.position(), before, "at {speed} times the speed");
+                hear(&mut heard, 1.);
+                assert_at(&player, after, 0.1);
+            }
+            // Several changes before the deck has taken any of them.
             let before = player.position();
-            player.set_speed(speed);
-            assert_eq!(player.position(), before, "at {speed} times the speed");
+            player.set_speed(4., keep);
+            player.set_speed(0.25, keep);
+            player.set_speed(2., keep);
+            assert_eq!(player.position(), before);
             hear(&mut heard, 1.);
-            assert_at(&player, after, 0.1);
+            assert_at(&player, 7.5, 0.1);
+            // After a seek as well.
+            seek(&player, &mut heard, 10);
+            hear(&mut heard, 1.);
+            player.set_speed(1., keep);
+            assert_at(&player, 12., 0.1);
+            hear(&mut heard, 1.);
+            assert_at(&player, 13., 0.1);
         }
-        // Several changes before the deck has taken any of them.
-        let before = player.position();
-        player.set_speed(4.);
-        player.set_speed(0.25);
-        player.set_speed(2.);
-        assert_eq!(player.position(), before);
-        hear(&mut heard, 1.);
-        assert_at(&player, 7.5, 0.1);
-        // After a seek as well.
-        seek(&player, &mut heard, 10);
-        hear(&mut heard, 1.);
-        player.set_speed(1.);
-        assert_at(&player, 12., 0.1);
-        hear(&mut heard, 1.);
-        assert_at(&player, 13., 0.1);
     }
 
     #[test]
     fn a_new_song_starts_at_zero_after_a_seek_at_any_speed() {
-        let (player, mut heard) = a_song_playing(48_000, 16);
-        hear(&mut heard, 1.);
-        seek(&player, &mut heard, 10);
-        player.set_speed(2.);
-        hear(&mut heard, 0.5);
-        player.stop();
-        hear(&mut heard, 0.1);
-        assert!(player.finished());
-        player.play(audio(48_000, 2, noise(2, 48_000 * 8)), 0., 0.);
-        assert_eq!(player.position(), Duration::ZERO, "not where the last one was");
-        hear(&mut heard, 1.);
-        assert_at(&player, 2., 0.1);
-        // And a seek in this one is its own.
-        seek(&player, &mut heard, 5);
-        player.set_speed(1.);
-        hear(&mut heard, 1.);
-        assert_at(&player, 6., 0.1);
+        for keep in [true, false] {
+            let (player, mut heard) = a_song_playing(48_000, 16);
+            hear(&mut heard, 1.);
+            seek(&player, &mut heard, 10);
+            player.set_speed(2., keep);
+            hear(&mut heard, 0.5);
+            player.stop();
+            hear(&mut heard, 0.1);
+            assert!(player.finished());
+            player.play(audio(48_000, 2, noise(2, 48_000 * 8)), 0., 0.);
+            assert_eq!(player.position(), Duration::ZERO, "not where the last one was");
+            hear(&mut heard, 1.);
+            assert_at(&player, 2., 0.1);
+            // And a seek in this one is its own.
+            seek(&player, &mut heard, 5);
+            player.set_speed(1., keep);
+            hear(&mut heard, 1.);
+            assert_at(&player, 6., 0.1);
+        }
     }
 
     /// As when the app takes a song up where it was left.
     #[test]
     fn a_seek_before_a_songs_first_sound_is_that_songs() {
-        let (player, mut heard) = a_song_playing(48_000, 4);
-        hear(&mut heard, 1.);
-        player.stop();
-        hear(&mut heard, 0.1);
-        player.set_speed(2.);
-        player.play(audio(48_000, 2, noise(2, 48_000 * 16)), 0., 0.);
-        seek(&player, &mut heard, 10);
-        hear(&mut heard, 1.);
-        assert_at(&player, 12., 0.1);
-        player.set_speed(1.);
-        hear(&mut heard, 1.);
-        assert_at(&player, 13., 0.1);
+        for keep in [true, false] {
+            let (player, mut heard) = a_song_playing(48_000, 4);
+            hear(&mut heard, 1.);
+            player.stop();
+            hear(&mut heard, 0.1);
+            player.set_speed(2., keep);
+            player.play(audio(48_000, 2, noise(2, 48_000 * 16)), 0., 0.);
+            seek(&player, &mut heard, 10);
+            hear(&mut heard, 1.);
+            assert_at(&player, 12., 0.1);
+            player.set_speed(1., keep);
+            hear(&mut heard, 1.);
+            assert_at(&player, 13., 0.1);
+        }
     }
 
     /// rodio keeps a seek it has no song for, and carries it out on the next
@@ -2444,18 +2447,141 @@ mod tests {
 
     #[test]
     fn a_song_joined_to_another_starts_at_zero_after_a_seek_at_any_speed() {
-        let (player, mut heard) = a_song_playing(48_000, 3);
-        player.queue(audio(48_000, 2, noise(2, 48_000 * 8)), 0.);
-        hear(&mut heard, 0.5);
-        seek(&player, &mut heard, 2);
-        player.set_speed(2.);
-        // The last second of the first song, and a second of the next.
-        hear(&mut heard, 1.);
-        assert_eq!(player.loaded(), 1);
-        assert_at(&player, 1., 0.1);
-        player.set_speed(1.);
-        hear(&mut heard, 1.);
-        assert_at(&player, 2., 0.1);
+        for keep in [true, false] {
+            let (player, mut heard) = a_song_playing(48_000, 3);
+            player.queue(audio(48_000, 2, noise(2, 48_000 * 8)), 0.);
+            hear(&mut heard, 0.5);
+            seek(&player, &mut heard, 2);
+            player.set_speed(2., keep);
+            // The last second of the first song, and a second of the next.
+            hear(&mut heard, 1.);
+            // Where the pitch is kept, 50 ms after the seek and 50 ms of the
+            // next song are not played faster.
+            if keep {
+                hear(&mut heard, 0.05);
+            }
+            assert_eq!(player.loaded(), 1);
+            assert_at(&player, 1., 0.1);
+            player.set_speed(1., keep);
+            hear(&mut heard, 1.);
+            assert_at(&player, 2., 0.1);
+        }
+    }
+
+    /// A song of one steady tone and the player it sounds from.
+    fn a_tone_playing(speed: f32, keep: bool) -> (Player, Reader) {
+        let (first, sound) = rodio::Player::new();
+        let (second, _) = rodio::Player::new();
+        let player = Player::with_decks(first, second, output(48_000));
+        player.set_speed(speed, keep);
+        player.play(audio(44_100, 2, steady(4)), 0., 0.);
+        (player, as_the_mixer(sound, 48_000))
+    }
+
+    /// Seconds of a tone of 440 Hz in stereo at 44.1 kHz.
+    fn steady(secs: usize) -> Vec<f32> {
+        let sample = |i: usize| 0.5 * (std::f64::consts::TAU * 440. * i as f64 / 44_100.).sin() as f32;
+        (0..44_100 * secs).flat_map(|i| [sample(i); 2]).collect()
+    }
+
+    /// The next seconds of the output, its left side.
+    fn next_secs(heard: &mut Reader, secs: f32) -> Vec<f32> {
+        heard.take((secs * 48_000.) as usize * 2).step_by(2).collect()
+    }
+
+    #[test]
+    fn the_pitch_moves_with_the_speed_only_where_it_is_not_kept() {
+        for (keep, hz, other) in [(true, 440., 660.), (false, 660., 440.)] {
+            let (player, mut heard) = a_tone_playing(1.5, keep);
+            next_secs(&mut heard, 1.6);
+            let sound = next_secs(&mut heard, 0.4);
+            assert_at(&player, 3., 0.05);
+            let (there, not) = (tone_level(&sound, 48_000, hz), tone_level(&sound, 48_000, other));
+            // Stretched sound is turned down by 3 dB.
+            let wanted = if keep { 0.354 } else { 0.5 };
+            assert!((there - wanted).abs() < 0.03 && not < 0.01, "keep {keep}: {there} at {hz} Hz, {not} at {other} Hz");
+        }
+    }
+
+    #[test]
+    fn the_switch_can_be_flipped_in_a_song() {
+        let (player, mut heard) = a_tone_playing(1.5, true);
+        next_secs(&mut heard, 0.5);
+        for (keep, hz, at) in [(false, 660., 1.35), (true, 440., 1.95), (false, 660., 2.55)] {
+            let before = player.position();
+            player.set_speed(1.5, keep);
+            assert_eq!(player.position(), before);
+            let sound = next_secs(&mut heard, 0.4);
+            assert_at(&player, at, 0.06);
+            let level = tone_level(&sound, 48_000, hz);
+            assert!(level > if keep { 0.28 } else { 0.4 }, "keep {keep}: {level} at {hz} Hz");
+        }
+    }
+
+    /// Two songs that are one tone in truth, at a speed that keeps the pitch.
+    #[test]
+    fn songs_join_without_a_gap_at_another_speed() {
+        for speed in [0.75, 1.5, 2.] {
+            let (player, mut heard) = a_tone_playing(speed, true);
+            player.queue(audio(44_100, 2, steady(4)), 0.);
+            next_secs(&mut heard, 4. / speed - 0.3);
+            assert_eq!(player.loaded(), 2);
+            let sound = next_secs(&mut heard, 0.6);
+            assert_eq!(player.loaded(), 1);
+            assert_at(&player, 0.3 * speed, 0.12);
+            let quietest = sound.chunks_exact(480).map(|part| part.iter().fold(0f32, |most, x| most.max(x.abs())));
+            let quietest = quietest.fold(1f32, f32::min);
+            // It is turned down by 3 dB while it is stretched.
+            assert!(quietest > 0.35 * 0.708, "at {speed} times the speed it falls to {quietest}");
+        }
+    }
+
+    #[test]
+    fn a_place_never_goes_back_while_a_song_is_waited_for() {
+        use crate::sources::arriving::{Incoming, tests::{fed, plain}};
+        // Ten seconds, of which the first three are here.
+        let mut bytes = wav();
+        let sound = bytes[44..].repeat(5);
+        bytes.truncate(40);
+        bytes.extend((sound.len() as u32).to_le_bytes());
+        bytes[4..8].copy_from_slice(&(36 + sound.len() as u32).to_le_bytes());
+        bytes.extend(sound);
+        let (server, body) = fed();
+        let incoming = Incoming { body, length: None, part: None };
+        let song = Arriving::start(bytes[..44 + 48_000].to_vec(), incoming, None, 1 << 30, plain(), None).unwrap();
+        let (player, mut heard) = playing_into_the_mixer(48_000);
+        player.set_speed(2., true);
+        player.play(Audio::arriving(&song).unwrap(), 0., 0.);
+        let mut before = Duration::ZERO;
+        let mut listen = |secs: f32| {
+            for _ in 0..(secs * 100.) as usize {
+                heard.by_ref().take(960).for_each(drop);
+                let now = player.position();
+                assert!(now >= before, "from {before:?} to {now:?}");
+                before = now;
+            }
+            before.as_secs_f32()
+        };
+        let at = listen(4.);
+        // The decoder reads in larger steps than the last of what is here.
+        assert!((2.7..=3.).contains(&at) && player.waiting(), "{at}");
+        // The rest comes, and all of it is heard from there.
+        server.send(Some(bytes[44 + 48_000..].to_vec())).unwrap();
+        drop(server);
+        for _ in 0..5_000 {
+            if !player.waiting() {
+                break;
+            }
+            listen(0.01);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let at = listen(1.);
+        assert!((4.5..5.4).contains(&at), "a second later: {at}");
+        for _ in 0..500 {
+            listen(0.01);
+        }
+        assert!(player.finished(), "{:?}, waiting {}, broken {}", player.position(), player.waiting(), player.broken_off());
+        assert!((player.position().as_secs_f32() - 10.).abs() < 0.03, "{:?}", player.position());
     }
 
     #[test]
@@ -2663,21 +2789,24 @@ mod tests {
 
     #[test]
     fn a_paused_song_stays_paused_in_another_output() {
-        let system = System::default();
-        let player = system.player();
-        player.play(audio(48_000, 2, noise(2, 48_000 * 8)), 0., 0.);
-        player.set_speed(2.);
-        system.hear(48_000);
-        player.pause();
-        system.hear(4_800);
-        let at = player.position();
-        assert!((at.as_secs_f32() - 2.).abs() < 0.05, "{at:?}");
-        player.reopen_output().unwrap();
-        assert!(system.hear(4_800).iter().all(|sample| *sample == 0.));
-        assert_eq!(player.position(), at);
-        player.resume();
-        system.hear(48_000);
-        assert_at(&player, 4., 0.05);
+        for keep in [true, false] {
+            let system = System::default();
+            let player = system.player();
+            player.play(audio(48_000, 2, noise(2, 48_000 * 8)), 0., 0.);
+            player.set_speed(2., keep);
+            // The first 50 ms are not played faster where the pitch is kept.
+            system.hear(if keep { 50_400 } else { 48_000 });
+            player.pause();
+            system.hear(4_800);
+            let at = player.position();
+            assert!((at.as_secs_f32() - 2.).abs() < 0.05, "{at:?}");
+            player.reopen_output().unwrap();
+            assert!(system.hear(4_800).iter().all(|sample| *sample == 0.));
+            assert_eq!(player.position(), at);
+            player.resume();
+            system.hear(48_000);
+            assert_at(&player, 4., 0.05);
+        }
     }
 
     /// As on a phone whose headphones are pulled out: the output is dead by
