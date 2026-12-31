@@ -6,13 +6,14 @@
 //! the output gets silence, which is counted: the song's place stands still
 //! meanwhile (`Wait`).
 //!
-//! The song is first decoded straight on from its beginning, which asks no
-//! format for anything but what comes next. A decoder that can jump looks at
-//! the end of many songs first, so one is opened only when there is somewhere
-//! to jump to.
+//! A song comes from its beginning on, and it is decoded like that: straight
+//! on, which asks no format for anything but what comes next. For a jump the
+//! decoder is opened anew and goes ahead to the place through what is here,
+//! without decoding it, and from there through what has yet to come. A decoder
+//! that can jump anywhere looks at the end of many songs first, so one is
+//! opened only for a song that is whole.
 
 use std::collections::VecDeque;
-use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -21,7 +22,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use rodio::Source;
 
-use crate::player::Audio;
+use crate::player::{Audio, Goes};
 use crate::sources::{Arriving, Codec};
 
 /// How much sound has to be ready before a song begins, in seconds.
@@ -146,7 +147,7 @@ struct Decoding {
     song: Arriving,
     orders: Arc<Orders>,
     decoder: Option<Decoder>,
-    /// Whether the decoder can jump. One that cannot is at `at`.
+    /// Whether the decoder can jump anywhere. One that cannot is at `at`.
     jumps: bool,
     at: Duration,
     /// The first sample of the next piece, where that has another layout.
@@ -158,12 +159,12 @@ struct Decoding {
 }
 
 impl Decoding {
-    fn open(&mut self, jumps: bool) -> Result<()> {
+    fn open(&mut self, goes: Goes) -> Result<()> {
         // The old one goes first, with what it holds.
         self.decoder = None;
         self.forget();
-        self.decoder = Some(Audio::decoder_of(&self.song, jumps, self.orders.stop.clone())?);
-        (self.jumps, self.at) = (jumps, Duration::ZERO);
+        self.decoder = Some(Audio::decoder_of(&self.song, goes, self.orders.stop.clone())?);
+        (self.jumps, self.at) = (goes == Goes::Anywhere, Duration::ZERO);
         Ok(())
     }
 
@@ -175,29 +176,45 @@ impl Decoding {
 
     /// Open the song at its beginning, in whichever way it can be.
     fn begin(&mut self) -> Result<()> {
-        if self.open(false).is_ok() {
+        if self.open(Goes::Onward).is_ok() {
             return Ok(());
         }
-        // One that says at its end what is in it, as some M4A files do.
-        if !self.song.can_jump() {
+        // One that says at its end what is in it, as some M4A files do. That
+        // end is fetched first, or the whole song before any of it is heard.
+        if !self.song.is_whole() && !self.song.gives_parts() {
             self.song.wait().map_err(|broken| anyhow!(broken.why))?;
         }
-        self.open(true)
+        self.song.reach(true);
+        let opened = self.open(Goes::Anywhere);
+        self.song.reach(false);
+        opened
     }
 
     fn jump(&mut self, to: Duration) {
-        if self.song.can_jump() {
-            let ready = (self.jumps && self.decoder.is_some()) || self.open(true).is_ok();
-            self.forget();
-            if ready && self.decoder.as_mut().is_some_and(|decoder| decoder.try_seek(to).is_ok()) {
+        self.forget();
+        if self.song.is_whole() {
+            if ((self.jumps && self.decoder.is_some()) || self.open(Goes::Anywhere).is_ok()) && self.go_to(to) {
                 return;
             }
+        } else if (self.open(Goes::Ahead).is_ok() || (!self.orders.any() && self.open(Goes::Anywhere).is_ok())) && self.go_to(to) {
+            // The next jump begins at the beginning again: there may be more
+            // of the song by then.
+            self.jumps = false;
+            return;
         }
         if self.orders.any() {
             return;
         }
+        // A decoder that only goes ahead has the first moment behind it as soon
+        // as it is opened, so that one is always reached from the beginning.
+        const FIRST: Duration = Duration::from_secs(1);
+        if to > FIRST && self.song.broken().is_some_and(|broken| !broken.cut_short) {
+            // The place never came. That is told, and what is here can be gone back to.
+            self.decoder = None;
+            return;
+        }
         // Straight on to the place, from the beginning if it lies behind.
-        if (self.jumps || self.decoder.is_none() || self.at > to) && let Err(err) = self.open(false) {
+        if (self.jumps || self.decoder.is_none() || self.at > to) && let Err(err) = self.open(Goes::Onward) {
             log::warn!("could not go to a place in a song: {err:#}");
             return;
         }
@@ -214,6 +231,16 @@ impl Decoding {
                 self.rest = Some(piece).filter(|piece| !piece.sound.is_empty());
             }
         }
+    }
+
+    /// Have the decoder go to a place. Where it fails it may be anywhere.
+    fn go_to(&mut self, to: Duration) -> bool {
+        let there = self.decoder.as_mut().is_some_and(|decoder| decoder.try_seek(to).is_ok());
+        match there {
+            true => self.at = to,
+            false => self.decoder = None,
+        }
+        there
     }
 
     /// The next stretch of sound, or `None` when there is no more to be had.
@@ -235,38 +262,37 @@ impl Decoding {
         self.held.pop_front()
     }
 
-    /// Take from what is held back whatever lies past the song's length.
+    /// Take from what is held back whatever lies past the song's end.
     fn cut_the_end(&mut self) {
-        let whole = Audio::decoder_of(&self.song, true, self.orders.stop.clone());
-        let Some(total) = whole.ok().and_then(|whole| whole.total_duration()) else { return };
-        // Opus counts its lead-in, which is not given out.
-        let total = total.saturating_sub(self.lead_in());
-        while let Some(over) = self.at.checked_sub(total).filter(|over| !over.is_zero())
-            && let Some(mut last) = self.held.pop_back()
-        {
-            let (channels, rate) = (last.channels.get() as usize, last.rate.get() as f64);
-            let frames = last.sound.len() / channels;
-            let cut = ((over.as_secs_f64() * rate).round() as usize).min(frames);
-            if cut == 0 {
-                self.held.push_back(last);
-                return;
-            }
-            self.at -= Duration::from_secs_f64(cut as f64 / rate).min(self.at);
-            last.sound.truncate((frames - cut) * channels);
-            if !last.sound.is_empty() {
+        let mut over = self.past_the_end().unwrap_or(0);
+        while over > 0 && let Some(mut last) = self.held.pop_back() {
+            let left = last.sound.len().saturating_sub(over);
+            over -= last.sound.len() - left;
+            last.sound.truncate(left);
+            if left > 0 {
                 self.held.push_back(last);
             }
         }
     }
 
-    /// How much sound at the beginning of an Opus song is to be thrown away:
-    /// it is in the song's first packet, in samples at 48 kHz.
-    fn lead_in(&self) -> Duration {
-        let mut head = [0u8; 256];
-        let read = self.song.reader(self.orders.stop.clone()).read(&mut head).unwrap_or(0);
-        let name = head[..read].windows(8).position(|eight| eight == b"OpusHead");
-        let samples = name.and_then(|at| head[..read].get(at + 10..at + 12)).map_or(0, |two| u16::from_le_bytes([two[0], two[1]]));
-        Duration::from_secs_f64(samples as f64 / 48_000.)
+    /// How many samples a decoder gives out past the song's end when it does
+    /// not look there first: as many as it gives out more over the last bit of
+    /// the song than one that does. How far the song has been decoded does not
+    /// tell, as a decoder of Vorbis lands a little late after a jump.
+    fn past_the_end(&self) -> Option<usize> {
+        // More than the last page holds: in that one the place would be off by
+        // just what is looked for.
+        const LAST: Duration = Duration::from_secs(10);
+        let open = |goes| Audio::decoder_of(&self.song, goes, self.orders.stop.clone()).ok();
+        let whole = open(Goes::Anywhere)?;
+        let from = whole.total_duration()?.saturating_sub(LAST);
+        let count = |mut decoder: Decoder| {
+            if !from.is_zero() {
+                decoder.try_seek(from).ok()?;
+            }
+            Some(decoder.count())
+        };
+        count(open(Goes::Onward)?)?.checked_sub(count(whole)?)
     }
 
     /// Decode on. A decoder that cannot jump is let go of where it stops: if
@@ -433,12 +459,19 @@ impl Ahead {
                 _ => self.made.try_recv(),
             };
             match next {
-                Ok((turn, _)) if turn != self.turn => {}
-                Ok((_, Made::Sound(piece))) => self.ready.push_back(piece),
-                Ok((_, last)) => self.last = Some(last),
+                Ok(made) => self.take_over(made),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => self.last = Some(Made::Over),
             }
+        }
+    }
+
+    fn take_over(&mut self, (turn, made): (u64, Made)) {
+        match made {
+            // From before the last jump.
+            _ if turn != self.turn => {}
+            Made::Sound(piece) => self.ready.push_back(piece),
+            last => self.last = Some(last),
         }
     }
 
@@ -526,10 +559,17 @@ impl Source for Ahead {
         self.turn += 1;
         let turn = self.turn;
         self.orders.tell(|told| told.jump = Some((turn, pos)));
-        // Makes room too, where the decoder waits for some.
-        while self.made.try_recv().is_ok() {}
+        // The decoder may be there before this thread goes on.
+        if cfg!(test) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.ready.clear();
         self.last = None;
+        // Makes room too, where the decoder waits for some. What it has made
+        // of the new place by now is not to be thrown away with the rest.
+        while let Ok(made) = self.made.try_recv() {
+            self.take_over(made);
+        }
         self.given = self.piece.sound.len();
         self.waits_for = Some(AFTER_A_JUMP);
         self.to_go_on = TO_GO_ON;
@@ -607,7 +647,7 @@ mod tests {
             if self.0.is_empty() {
                 return Ok(0);
             }
-            let read = self.0.len().min(into.len()).min(16);
+            let read = self.0.len().min(into.len()).min(400);
             into[..read].copy_from_slice(&self.0[..read]);
             self.0.drain(..read);
             Ok(read)
@@ -619,7 +659,7 @@ mod tests {
         // One that can be left for a part of the song comes on slowly.
         let body = if part.is_some() { Box::new(Slow(song[here..].to_vec())) } else { body };
         let incoming = Incoming { body, length, part };
-        (server, Arriving::start(song[..here].to_vec(), incoming, sniff(&song[..64]), 1 << 30, plain()).unwrap())
+        (server, Arriving::start(song[..here].to_vec(), incoming, sniff(&song[..64]), 1 << 30, plain(), None).unwrap())
     }
 
     fn parts_of(song: &[u8]) -> Option<Part> {
@@ -707,7 +747,7 @@ mod tests {
     fn a_jump_goes_to_the_place_whatever_the_server_can_do() {
         let bytes = long_song(8);
         let secs = Duration::from_secs_f32;
-        // With parts, though next to nothing is here; without them, with all of it here; and without a length.
+        // With little of it here, with all of it here, and without a length.
         for (name, here, length, part) in [
             ("parts", secs_of(2.), Some(bytes.len() as u64), parts_of(&bytes)),
             ("no parts", bytes.len() - 1, Some(bytes.len() as u64), None),
@@ -733,28 +773,59 @@ mod tests {
     #[test]
     fn a_jump_in_a_compressed_song_lands_where_one_in_the_whole_song_does() {
         for (name, bytes) in SONGS {
-            let to = Duration::from_millis(250);
-            let mut whole = Audio::from_bytes(bytes).unwrap().samples();
-            let channels = whole.channels().get() as usize;
-            whole.try_seek(to).unwrap();
-            let right: Vec<f32> = whole.take(4000 * channels).collect();
-            let half = bytes.len() / 2;
-            let (_server, song) = begun(bytes, half, Some(bytes.len() as u64), parts_of(bytes));
-            let mut ahead = Ahead::new(&song).unwrap();
-            ahead.try_seek(to).unwrap();
-            let mut got = Vec::new();
-            let began = Instant::now();
-            while got.len() < right.len() {
-                assert!(began.elapsed() < Duration::from_secs(5), "{name}: {} of {}", got.len(), right.len());
-                let Some(sound) = ahead.next() else { break };
-                if ahead.silence == 0 {
-                    got.push(sound);
+            // A place that is here, and one that has yet to come.
+            for (to, here) in [(200, bytes.len() * 3 / 4), (300, bytes.len() / 4)] {
+                let to = Duration::from_millis(to);
+                let mut whole = Audio::from_bytes(bytes).unwrap().samples();
+                whole.try_seek(to).unwrap();
+                let right: Vec<f32> = whole.collect();
+                let (_server, song) = begun(bytes, here, Some(bytes.len() as u64), nothing_out_of_turn());
+                let mut ahead = Ahead::new(&song).unwrap();
+                ahead.try_seek(to).unwrap();
+                let mut got = Vec::new();
+                let began = Instant::now();
+                while let Some(sound) = ahead.next() {
+                    assert!(began.elapsed() < Duration::from_secs(5), "{name}: {} of {}", got.len(), right.len());
+                    if ahead.silence == 0 {
+                        got.push(sound);
+                    }
                 }
+                // AAC fills in some noise by chance, which goes on where it was before the jump.
+                let near = if name.contains("M4A") || name == "AAC" { 0.05 } else { 1e-6 };
+                let other = got.iter().zip(&right).position(|(got, right)| (got - right).abs() > near);
+                assert!(other.is_none(), "{name}, {to:?}: other from {other:?} of {}", got.len());
+                assert_eq!(got.len(), right.len(), "{name}, {to:?}");
             }
-            // AAC fills in noise by chance, so it need not be the same to the last bit.
-            let other = got.iter().zip(&right).position(|(got, right)| (got - right).abs() > 1e-3);
-            assert!(other.is_none() && got.len() > right.len() / 2, "{name}: {} of {}, other from {other:?}", got.len(), right.len());
         }
+    }
+
+    #[test]
+    fn a_song_with_its_index_at_the_end_begins_before_the_middle_is_here() {
+        // With room between its sound and its index, which the sound does not mind.
+        let bytes: &[u8] = include_bytes!("testdata/aac-5.1-fdk.m4a");
+        let index = bytes.windows(4).position(|four| four == b"moov").unwrap() - 4;
+        let room = [&800_000u32.to_be_bytes()[..], b"free", &vec![0; 799_992]].concat();
+        let long = [&bytes[..index], &room, &bytes[index..]].concat();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (kept, all) = (asked.clone(), long.clone());
+        let part: Part = Box::new(move |range| {
+            let bytes = all[range.start as usize..range.end as usize].to_vec();
+            kept.lock().unwrap().push(range);
+            Ok(Some(Box::new(Slow(bytes)) as Body))
+        });
+        let (_server, song) = begun(&long, 64, Some(long.len() as u64), Some(part));
+        let mut ahead = Ahead::new(&song).unwrap();
+        ahead.try_seek(Duration::from_millis(100)).unwrap();
+        next_sound(&mut ahead);
+        assert!(song.loaded().unwrap() < 0.5);
+        // Its index, with a little before it, and then the rest in one go.
+        let asked: Vec<usize> = asked.lock().unwrap().iter().map(|range| range.start as usize).collect();
+        assert!(asked.len() == 2 && asked[0] + 64 * 1024 >= index + room.len() && asked[1] < 100_000, "{asked:?}");
+    }
+
+    /// A server that gives parts, and is not to be asked for any.
+    fn nothing_out_of_turn() -> Option<Part> {
+        Some(Box::new(|range| panic!("asked for {range:?}")))
     }
 
     #[test]
@@ -803,6 +874,26 @@ mod tests {
         ahead.try_seek(Duration::from_secs(2)).unwrap();
         assert!(!wait.broken());
         assert!(place(next_sound(&mut ahead)).abs_diff(2 * RATE as usize) <= 1);
+    }
+
+    #[test]
+    fn a_song_that_broke_off_can_be_heard_again_from_its_beginning() {
+        for (name, bytes) in SONGS.into_iter().filter(|(name, _)| !name.contains("M4A")) {
+            let (server, song) = begun(bytes, bytes.len() * 3 / 4, Some(bytes.len() as u64), None);
+            // First, as some of these are too short to begin with before their end.
+            server.send(None).unwrap();
+            assert!(song.wait().is_err());
+            // An Ogg page that is not all here says nothing.
+            let Ok(mut ahead) = Ahead::new(&song) else {
+                assert!(name.contains("Opus") || name == "Vorbis", "{name}");
+                continue;
+            };
+            for _ in 0..2 {
+                ahead.try_seek(Duration::ZERO).unwrap();
+                next_sound(&mut ahead);
+                assert!(!ahead.wait().broken(), "{name}");
+            }
+        }
     }
 
     #[test]

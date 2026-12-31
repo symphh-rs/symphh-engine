@@ -1,12 +1,17 @@
 //! A song that can be played while it is still being fetched.
 //!
 //! [`Arriving`] is that song. A thread of its own writes down what the server
-//! sends, and a `Reader` gives it to a decoder, which waits where it asks for
-//! bytes that are not here yet. A server that gives parts of a file is asked
-//! for the part a decoder waits for, so that a jump ahead need not wait for
-//! all that lies between, and for the rest of the song where a connection
-//! broke. Once the song is whole it goes into the song cache, and is read from
-//! there. When nobody has the song any more, the fetching stops.
+//! sends, from the beginning on, and a `Reader` gives it to a decoder, which
+//! waits where it asks for bytes that are not here yet. So there is never a
+//! gap in what is here: whatever lies before a place that was heard can be
+//! heard again without asking the server. A server that gives parts of a file
+//! is asked for the rest of the song where a connection broke. The one other
+//! part that is asked for is the end of a song that has its index there, as it
+//! cannot be played without that.
+//!
+//! Once the song is whole it goes into the song cache, and is read from there.
+//! When nobody has it any more, the fetching pauses, and the song stays for a
+//! while ([`Recent`]) or is let go of.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -19,6 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 
 use super::Codec;
+use super::recent::{Place, Recent};
 
 /// The bytes of a reply, as they come.
 pub(crate) type Body = Box<dyn Read + Send>;
@@ -50,14 +56,17 @@ impl Incoming {
     }
 }
 
-/// How far ahead of what is coming a decoder's wish may lie and still be
-/// waited for: as far as the line gets in this time. For anything further the
-/// server is asked anew, which takes about as long.
-const NEAR: Duration = Duration::from_millis(500);
-/// The same in bytes, for a line whose speed is not known yet.
-const NEAR_AT_FIRST: u64 = 256 * 1024;
-/// How long a line is looked at before its speed counts as known.
-const MEASURE: Duration = Duration::from_millis(200);
+/// How far ahead of what is coming the index of a song may lie and still be
+/// waited for, in bytes. For one further on the server is asked.
+const NEAR: u64 = 256 * 1024;
+
+/// How long a song that nobody has any more stays, to be there if it is played
+/// again: it is one tap on "next" too many, or one step back in the queue.
+const STAYS: Duration = Duration::from_secs(10 * 60);
+/// How long its connection is kept for it, with nothing read from it. After
+/// that the rest is asked for anew if it is wanted, and a song whose server
+/// gives no parts is let go of: it could not go on.
+const LINE_STAYS: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(60) };
 
 /// How long to wait before each new try after a connection broke, in
 /// milliseconds. The last holds for every try after it.
@@ -69,8 +78,8 @@ const GIVE_UP_AFTER: Duration = if cfg!(test) { Duration::from_millis(100) } els
 
 const LOST: &str = "The connection to the server was lost.";
 
-/// How long a failed jump keeps the next one from being tried.
-const JUMP_AGAIN: Duration = Duration::from_secs(2);
+/// How long after the index of a song did not come it is asked for again.
+const REACH_AGAIN: Duration = Duration::from_secs(2);
 
 /// A song held in memory, whole.
 #[derive(Clone)]
@@ -106,19 +115,42 @@ struct State {
     /// The stretches that are here, in order, none touching the next.
     here: Vec<Range<u64>>,
     length: Option<u64>,
+    /// About how long it will be, where the server did not say.
+    expected: Option<u64>,
     /// Whether parts can be asked for.
     parts: bool,
     /// Where a decoder waits.
     wanted: Option<u64>,
+    /// Whether the place it waits for is fetched before what lies between.
+    reaches: bool,
     /// Set once no more bytes come.
     end: Option<Result<(), Broken>>,
     /// Set once all is done, the song cache included.
     over: bool,
-    /// Nobody has the song any more.
-    dropped: bool,
+    /// How many have the song.
+    users: usize,
+    /// When the last of them let go of it.
+    left: Option<Instant>,
+    /// Whether it stays for a while then, and its connection with it.
+    stays: bool,
+    line_stays: bool,
+    /// It is let go of, or in the song cache: not to be had from here.
+    gone: bool,
 }
 
-struct Shared {
+impl State {
+    /// For how long nobody has had it. `None` while somebody has.
+    fn idle(&self) -> Option<Duration> {
+        (self.users == 0).then(|| self.left.map_or(Duration::ZERO, |left| left.elapsed()))
+    }
+
+    /// For how much longer it stays, now that nobody has it.
+    fn stays_for(&self, idle: Duration) -> Option<Duration> {
+        STAYS.checked_sub(idle).filter(|left| self.stays && !left.is_zero())
+    }
+}
+
+pub(super) struct Shared {
     state: Mutex<State>,
     more: Condvar,
 }
@@ -130,6 +162,32 @@ impl Shared {
 
     fn wait<'a>(&self, state: MutexGuard<'a, State>, at_most: Duration) -> MutexGuard<'a, State> {
         self.more.wait_timeout(state, at_most).unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// When the last of its users let go of it, and how many bytes of memory
+    /// it takes meanwhile. `None` while somebody has it.
+    pub fn left(&self) -> Option<(Instant, usize)> {
+        let state = self.state();
+        let bytes = match &state.held {
+            // Room that nothing was written to yet is not taken.
+            Held::Coming(_) => state.here.iter().map(|range| range.end - range.start).sum::<u64>() as usize,
+            Held::Whole(whole) => whole.0.len(),
+            Held::File(_) => 0,
+        };
+        state.left.filter(|_| state.users == 0 && !state.gone).map(|left| (left, bytes))
+    }
+
+    pub fn is_whole(&self) -> bool {
+        !matches!(self.state().held, Held::Coming(_))
+    }
+
+    /// Whether it is to stay, now that nobody has it, and its connection.
+    pub fn keep(&self, stays: bool, line: bool) {
+        let mut state = self.state();
+        if state.users == 0 {
+            (state.stays, state.line_stays) = (stays, line);
+            self.more.notify_all();
+        }
     }
 }
 
@@ -159,18 +217,46 @@ fn add(here: &mut Vec<Range<u64>>, new: Range<u64>) {
 }
 
 /// Has the song fetched for as long as somebody has it.
-struct Handle(Arc<Shared>);
+struct Handle {
+    shared: Arc<Shared>,
+    recent: Option<Recent>,
+}
+
+impl Handle {
+    /// `None` when the song can no longer be had.
+    fn new(shared: Arc<Shared>, recent: Option<Recent>) -> Option<Self> {
+        let mut state = shared.state();
+        if state.gone || matches!(state.end, Some(Err(_))) || (state.users == 0 && state.left.is_some() && !state.stays) {
+            return None;
+        }
+        state.users += 1;
+        (state.left, state.line_stays) = (None, true);
+        shared.more.notify_all();
+        drop(state);
+        Some(Self { shared, recent })
+    }
+}
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        self.0.state().dropped = true;
-        self.0.more.notify_all();
+        let mut state = self.shared.state();
+        state.users -= 1;
+        let last = state.users == 0;
+        if last {
+            state.left = Some(Instant::now());
+        }
+        drop(state);
+        self.shared.more.notify_all();
+        if let Some(recent) = self.recent.as_ref().filter(|_| last) {
+            recent.trim();
+        }
     }
 }
 
 /// A song on its way from a server, which can be played meanwhile
 /// ([`crate::player::Audio::arriving`]). Every copy of this is the same song.
-/// With the last one dropped, the fetching stops and nothing is kept.
+/// With the last one dropped the fetching pauses, and the song stays for some
+/// minutes: [`super::song`] gives it out again as far as it has come.
 #[derive(Clone)]
 pub struct Arriving {
     handle: Arc<Handle>,
@@ -190,7 +276,16 @@ pub(crate) struct Ending {
 
 impl Arriving {
     /// Go on fetching what has begun to come. `head` is what was read of it.
-    pub(crate) fn start(head: Vec<u8>, incoming: Incoming, codec: Option<Codec>, limit: u64, ending: Ending) -> Result<Self> {
+    /// `place`: what it is known by among the songs played recently. Without
+    /// one it goes when it is let go of.
+    pub(crate) fn start(
+        head: Vec<u8>,
+        incoming: Incoming,
+        codec: Option<Codec>,
+        limit: u64,
+        ending: Ending,
+        place: Option<Place>,
+    ) -> Result<Self> {
         let Incoming { body, length, part } = incoming;
         if length.is_some_and(|length| length > limit) {
             bail!("The server's file is too large to be a song.");
@@ -213,20 +308,43 @@ impl Arriving {
             held: Held::Coming(bytes),
             here: if at > 0 { vec![0..at] } else { Vec::new() },
             length,
+            expected: place.as_ref().and_then(|place| place.expected),
             parts: part.is_some(),
             wanted: None,
+            reaches: false,
             end: None,
             over: false,
-            dropped: false,
+            users: 0,
+            left: None,
+            stays: place.is_some(),
+            line_stays: true,
+            gone: false,
         };
         let shared = Arc::new(Shared { state: Mutex::new(state), more: Condvar::new() });
-        let fetching = Fetching { shared: shared.clone(), body: Some(body), at, until: length, part, limit, no_jump_before: None, since: (Instant::now(), 0) };
-        std::thread::Builder::new().name("song".into()).spawn(move || fetching.run(ending))?;
-        Ok(Self { handle: Arc::new(Handle(shared)), codec })
+        let recent = place.as_ref().map(|place| place.recent.clone());
+        let handle = Handle::new(shared.clone(), recent.clone()).ok_or_else(|| anyhow!("this song is gone already"))?;
+        let song = Self { handle: Arc::new(handle), codec };
+        if let Some(place) = place {
+            place.take(&shared, codec);
+        }
+        let fetching = Fetching { shared: shared.clone(), recent: recent.clone(), body: Some(body), at, until: length, part, limit, no_reach_before: None };
+        if let Err(err) = std::thread::Builder::new().name("song".into()).spawn(move || fetching.run(ending)) {
+            if let Some(recent) = recent {
+                recent.forget(&shared);
+            }
+            return Err(err.into());
+        }
+        Ok(song)
+    }
+
+    /// A song that was let go of a while ago, or that somebody has.
+    pub(super) fn again(shared: &Arc<Shared>, recent: &Recent, codec: Option<Codec>) -> Option<Self> {
+        let handle = Handle::new(shared.clone(), Some(recent.clone()))?;
+        Some(Self { handle: Arc::new(handle), codec })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.handle.0.state()
+        self.handle.shared.state()
     }
 
     /// Whether no more of it comes: it is whole, or broken off.
@@ -244,6 +362,22 @@ impl Arriving {
         match &self.state().held {
             Held::File(path) => Some(path.clone()),
             _ => None,
+        }
+    }
+
+    /// How much of it is here, from its beginning on, as a part of the whole:
+    /// 1 when all of it is. For a song whose size the server did not say this
+    /// is a guess. `None` where there is nothing to guess from.
+    pub fn loaded(&self) -> Option<f32> {
+        let state = self.state();
+        if !matches!(state.held, Held::Coming(_)) {
+            return Some(1.);
+        }
+        let here = here_until(&state.here, 0).unwrap_or(0) as f64;
+        let part = |whole: u64| (whole > 0).then(|| (here / whole as f64) as f32);
+        match state.length {
+            Some(length) => part(length),
+            None => part(state.expected?).map(|part| part.min(0.99)),
         }
     }
 
@@ -267,7 +401,7 @@ impl Arriving {
     pub fn wait(&self) -> Result<(), Broken> {
         let mut state = self.state();
         while !state.over {
-            state = self.handle.0.wait(state, Duration::from_secs(1));
+            state = self.handle.shared.wait(state, Duration::from_secs(1));
         }
         state.end.clone().unwrap_or(Ok(()))
     }
@@ -276,31 +410,71 @@ impl Arriving {
         self.codec
     }
 
-    /// Whether a decoder can go anywhere in it without waiting for all that
-    /// lies before: it is whole, or the server gives parts of it.
-    pub(crate) fn can_jump(&self) -> bool {
-        let state = self.state();
-        state.length.is_some() && (state.parts || !matches!(state.held, Held::Coming(_)))
+    /// Whether all of it is here, so that a decoder can go anywhere in it.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.handle.shared.is_whole()
+    }
+
+    /// Whether the server can be asked for parts of it.
+    pub(crate) fn gives_parts(&self) -> bool {
+        self.state().parts
+    }
+
+    /// While this is on, a place that a decoder asks for is fetched before all
+    /// that lies between.
+    pub(crate) fn reach(&self, on: bool) {
+        self.state().reaches = on;
+        self.handle.shared.more.notify_all();
     }
 
     /// Reads it from the start. `stop` ends any wait with an error.
     pub(crate) fn reader(&self, stop: Arc<AtomicBool>) -> Reader {
-        Reader { shared: self.handle.0.clone(), at: 0, file: None, stop }
+        Reader { shared: self.handle.shared.clone(), at: 0, file: None, table: None, stop }
+    }
+
+    /// For a FLAC file: reads it without the table of places in it, and says
+    /// how much of it is here. With these its decoder looks for a place in what
+    /// is here first, and goes on from the end of that. With the table or the
+    /// real length it would look in what has yet to come. `None` for any other
+    /// format.
+    pub(crate) fn flac_reader(&self, stop: Arc<AtomicBool>) -> Option<(Reader, u64)> {
+        let state = self.state();
+        let Held::Coming(bytes) = &state.held else { return None };
+        let here = here_until(&state.here, 0)?;
+        let table = flac_table(bytes.get(..here as usize)?)?;
+        drop(state);
+        Some((Reader { table, ..self.reader(stop) }, here))
+    }
+}
+
+/// Where the block with the table of places begins in a FLAC file, if there is
+/// one. The outer `None`: it is no such file, or not all of its head is here.
+fn flac_table(bytes: &[u8]) -> Option<Option<u64>> {
+    const TABLE: u8 = 3;
+    let mut at = bytes.starts_with(b"fLaC").then_some(4)?;
+    loop {
+        let [kind, size @ ..] = *bytes.get(at..at + 4)?.first_chunk::<4>()?;
+        if kind & 0x7f == TABLE {
+            return Some(Some(at as u64));
+        }
+        at += 4 + u32::from_be_bytes([0, size[0], size[1], size[2]]) as usize;
+        if kind & 0x80 != 0 {
+            return (at < bytes.len()).then_some(None);
+        }
     }
 }
 
 /// The thread's side of it.
 struct Fetching {
     shared: Arc<Shared>,
+    recent: Option<Recent>,
     /// What is coming, from `at` up to `until`.
     body: Option<Body>,
     at: u64,
     until: Option<u64>,
     part: Option<Part>,
     limit: u64,
-    no_jump_before: Option<Instant>,
-    /// When `body` began, and how much of it has come.
-    since: (Instant, u64),
+    no_reach_before: Option<Instant>,
 }
 
 /// What to do next.
@@ -310,16 +484,43 @@ enum Step {
     /// Nothing comes, and no part can be asked for.
     Stuck,
     Whole,
-    Dropped,
+    /// Nobody has the song: wait for so long at most, and look again.
+    Rest(Duration),
+    /// And its connection is not to be kept.
+    HangUp,
+    Gone,
 }
 
 impl Fetching {
     fn run(mut self, ending: Ending) {
+        self.see_to_it(ending);
+        self.stay();
+        if let Some(recent) = &self.recent {
+            recent.forget(&self.shared);
+        }
+    }
+
+    /// Keep a song that is held in memory for as long as it is to be had.
+    fn stay(&self) {
+        const LONG: Duration = Duration::from_secs(3600);
+        let mut state = self.shared.state();
+        while self.recent.is_some() && matches!((&state.held, &state.end), (Held::Whole(_), Some(Ok(())))) {
+            let more = match state.idle() {
+                None => Some(LONG),
+                Some(idle) => state.stays_for(idle),
+            };
+            let Some(more) = more else { break };
+            state = self.shared.wait(state, more);
+        }
+        state.gone = true;
+    }
+
+    fn see_to_it(&mut self, ending: Ending) {
         let fetched = self.fetch();
         // The connection goes back before the rest is done.
         self.body = None;
         let mut state = self.shared.state();
-        if state.dropped {
+        if state.gone {
             return;
         }
         if let Err(why) = fetched {
@@ -355,44 +556,45 @@ impl Fetching {
         self.shared.more.notify_all();
     }
 
-    /// How far the line gets in the time that is worth waiting, in bytes.
-    fn near(&self) -> u64 {
-        let (began, got) = self.since;
-        match began.elapsed() {
-            time if time < MEASURE => NEAR_AT_FIRST,
-            time => (got as f64 * NEAR.as_secs_f64() / time.as_secs_f64()) as u64,
-        }
-    }
-
     fn step(&self) -> Step {
-        let state = self.shared.state();
-        if state.dropped {
-            return Step::Dropped;
+        let mut state = self.shared.state();
+        if state.length.is_some_and(|length| missing(&state.here, 0, length).is_none()) {
+            return Step::Whole;
+        }
+        if let Some(idle) = state.idle() {
+            let line = self.body.is_some() && state.line_stays && idle < LINE_STAYS;
+            return match state.stays_for(idle) {
+                Some(_) if line => Step::Rest(LINE_STAYS - idle),
+                Some(more) if self.part.is_some() && self.body.is_none() => Step::Rest(more),
+                Some(_) if self.part.is_some() => Step::HangUp,
+                _ => {
+                    state.gone = true;
+                    Step::Gone
+                }
+            };
         }
         let Some(length) = state.length else {
             return if self.body.is_some() { Step::Read } else { Step::Stuck };
         };
-        let Some(first) = missing(&state.here, 0, length) else { return Step::Whole };
+        let first = missing(&state.here, 0, length).unwrap_or(length..length);
         // It has come to a stretch that is here already.
         let going = self.body.is_some()
             && self.until.is_none_or(|until| self.at < until)
             && here_until(&state.here, self.at).is_none();
-        if self.part.is_some()
+        if state.reaches
+            && self.part.is_some()
             && let Some(wanted) = state.wanted.filter(|at| *at < length && here_until(&state.here, *at).is_none())
-            && !(going && wanted.checked_sub(self.at).is_some_and(|ahead| ahead <= self.near()))
-            && self.no_jump_before.is_none_or(|when| Instant::now() >= when)
+            && !(going && wanted.checked_sub(self.at).is_some_and(|ahead| ahead <= NEAR))
+            && self.no_reach_before.is_none_or(|when| Instant::now() >= when)
             && let Some(hole) = missing(&state.here, wanted, length)
         {
             return Step::Ask(hole);
         }
-        if going {
-            return Step::Read;
+        match going {
+            true => Step::Read,
+            false if self.part.is_none() => Step::Stuck,
+            false => Step::Ask(first),
         }
-        if self.part.is_none() {
-            return Step::Stuck;
-        }
-        // What follows is played before what was jumped over.
-        Step::Ask(missing(&state.here, self.at, length).unwrap_or(first))
     }
 
     /// Fetch until the song is whole. The error is why it will not be, in
@@ -402,12 +604,24 @@ impl Fetching {
         let (mut tries, mut last) = (0, Instant::now());
         loop {
             let trouble = match self.step() {
-                Step::Whole | Step::Dropped => return Ok(()),
+                Step::Whole | Step::Gone => return Ok(()),
+                Step::Rest(at_most) => {
+                    let state = self.shared.state();
+                    if state.users == 0 {
+                        drop(self.shared.wait(state, at_most));
+                    }
+                    // The rest it had is no silence of the server.
+                    (tries, last) = (0, Instant::now());
+                    continue;
+                }
+                Step::HangUp => {
+                    self.body = None;
+                    continue;
+                }
                 Step::Stuck => return Err(LOST.into()),
                 Step::Ask(range) => match self.part.as_ref().map(|part| part(range.clone())) {
                     Some(Ok(Some(body))) => {
                         (self.body, self.at, self.until) = (Some(body), range.start, Some(range.end));
-                        self.since = (Instant::now(), 0);
                         continue;
                     }
                     // It said it gives parts, and does not.
@@ -417,8 +631,8 @@ impl Fetching {
                         continue;
                     }
                     Some(Err(err)) if self.body.is_some() => {
-                        log::warn!("could not jump ahead in a song: {err:#}");
-                        self.no_jump_before = Some(Instant::now() + JUMP_AGAIN);
+                        log::warn!("could not get the index of a song: {err:#}");
+                        self.no_reach_before = Some(Instant::now() + REACH_AGAIN);
                         continue;
                     }
                     Some(Err(err)) => format!("{err:#}"),
@@ -445,7 +659,7 @@ impl Fetching {
             let (began, pause) = (Instant::now(), Duration::from_millis(AGAIN_AFTER[tries.min(AGAIN_AFTER.len() - 1)]));
             tries += 1;
             let mut state = self.shared.state();
-            while !state.dropped {
+            while state.users > 0 {
                 let pause = if state.wanted.is_some() { pause.min(SILENT_FOR) } else { pause };
                 let Some(left) = pause.checked_sub(began.elapsed()).filter(|left| !left.is_zero()) else { break };
                 state = self.shared.wait(state, left);
@@ -482,7 +696,6 @@ impl Fetching {
         drop(state);
         self.shared.more.notify_all();
         self.at = to;
-        self.since.1 += read as u64;
         Ok(true)
     }
 }
@@ -496,11 +709,27 @@ pub(crate) struct Reader {
     at: u64,
     /// The song in the cache, once it is read from there.
     file: Option<File>,
+    /// Where a block begins that is to be passed over.
+    table: Option<u64>,
     stop: Arc<AtomicBool>,
 }
 
 impl Read for Reader {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        let from = self.at;
+        let read = self.read_on(into)?;
+        if let Some(at) = self.table.and_then(|table| table.checked_sub(from))
+            && let Some(kind) = into[..read].get_mut(at as usize)
+        {
+            // Room left free, as a decoder takes it.
+            *kind = (*kind & 0x80) | 1;
+        }
+        Ok(read)
+    }
+}
+
+impl Reader {
+    fn read_on(&mut self, into: &mut [u8]) -> io::Result<usize> {
         if into.is_empty() {
             return Ok(0);
         }
@@ -733,13 +962,13 @@ pub(crate) mod tests {
         let whole = song(200_000);
         for length in [Some(whole.len() as u64), None] {
             let (server, body) = fed();
-            let song = Arriving::start(whole[..100].to_vec(), Incoming { body, length, part: None }, None, 1 << 30, plain()).unwrap();
+            let song = Arriving::start(whole[..100].to_vec(), Incoming { body, length, part: None }, None, 1 << 30, plain(), None).unwrap();
             let mut reader = reader(&song);
             let mut got = vec![0; 60_000];
             server.send(Some(whole[100..60_000].to_vec())).unwrap();
             reader.read_exact(&mut got).unwrap();
             assert!(got == whole[..60_000]);
-            assert!(!song.is_over() && song.size() == length && !song.can_jump());
+            assert!(!song.is_over() && song.size() == length && !song.is_whole());
             // The rest comes while it is waited for.
             let waits = std::thread::spawn(move || {
                 let mut rest = Vec::new();
@@ -750,18 +979,40 @@ pub(crate) mod tests {
             assert!(waits.join().unwrap().unwrap() == whole[60_000..]);
             assert_eq!(song.wait(), Ok(()));
             assert_eq!((song.size(), song.in_memory()), (Some(200_000), 200_000));
-            assert!(song.can_jump());
+            assert!(song.is_whole());
         }
     }
 
     #[test]
-    fn a_place_far_ahead_is_asked_for_and_the_gap_is_filled_after() {
+    fn a_place_far_ahead_comes_in_its_turn() {
         let whole = song(3_000_000);
         let (part, asked) = parts_of(&whole);
         let (server, body) = fed();
         let incoming = Incoming { body, length: Some(whole.len() as u64), part: Some(part) };
-        let song = Arriving::start(whole[..1000].to_vec(), incoming, None, 1 << 30, plain()).unwrap();
-        assert!(song.can_jump());
+        let song = Arriving::start(whole[..1000].to_vec(), incoming, None, 1 << 30, plain(), None).unwrap();
+        let mut reader = reader(&song);
+        reader.seek(SeekFrom::End(-10)).unwrap();
+        let mut last = [0; 10];
+        let waits = std::thread::spawn(move || reader.read_exact(&mut last).map(|()| last));
+        for piece in whole[1000..].chunks(500_000) {
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(!waits.is_finished());
+            server.send(Some(piece.to_vec())).unwrap();
+        }
+        assert_eq!(waits.join().unwrap().unwrap(), whole[whole.len() - 10..]);
+        assert_eq!(song.wait(), Ok(()));
+        assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+    }
+
+    #[test]
+    fn an_index_at_the_end_is_asked_for_and_the_rest_comes_in_order_after() {
+        let whole = song(3_000_000);
+        let (part, asked) = parts_of(&whole);
+        let (server, body) = fed();
+        let incoming = Incoming { body, length: Some(whole.len() as u64), part: Some(part) };
+        let song = Arriving::start(whole[..1000].to_vec(), incoming, None, 1 << 30, plain(), None).unwrap();
+        assert!(song.gives_parts());
+        song.reach(true);
         let mut reader = reader(&song);
         reader.seek(SeekFrom::End(-10)).unwrap();
         let mut last = [0; 10];
@@ -778,13 +1029,121 @@ pub(crate) mod tests {
         assert_eq!((asked.len(), asked[1].end), (2, 2_999_990), "{asked:?}");
     }
 
+    /// A song among recent ones, of which nothing has come but `head`.
+    fn placed(recent: &Recent, name: &str, head: &[u8], incoming: Incoming) -> Arriving {
+        let arrived = super::super::Arrived { codec: None, bytes: 0, converted: false, fell_back: false };
+        let place = Place { recent: recent.clone(), name: name.into(), arrived, expected: Some(1000) };
+        Arriving::start(head.to_vec(), incoming, None, 1 << 30, plain(), Some(place)).unwrap()
+    }
+
+    /// Wait for something that another thread does.
+    fn soon(what: &str, is: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !is() {
+            assert!(began.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_song_that_was_left_goes_on_where_it_was() {
+        let whole = song(500_000);
+        // Asked for again at once, and after its connection was let go of.
+        for (later, asks) in [(Duration::ZERO, None), (LINE_STAYS * 2, Some(200_000..500_000))] {
+            let recent = Recent::default();
+            let (part, asked) = parts_of(&whole);
+            let (server, body) = fed();
+            let song = placed(&recent, "a", &whole[..200_000], Incoming { body, length: Some(500_000), part: Some(part) });
+            assert_eq!(song.loaded(), Some(0.4));
+            drop(song);
+            std::thread::sleep(later);
+            assert!(asked.lock().unwrap().is_empty(), "nothing is fetched for nobody");
+            assert!(recent.find("b", false).is_none() && recent.find("a", true).is_none());
+            let (song, arrived) = recent.find("a", false).unwrap();
+            // It may have gone on by now, but not from the beginning.
+            assert!(song.loaded() >= Some(0.4) && arrived.bytes == 500_000);
+            let _ = server.send(Some(whole[200_000..].to_vec()));
+            let mut got = Vec::new();
+            reader(&song).read_to_end(&mut got).unwrap();
+            assert!(got == whole);
+            assert_eq!(asked.lock().unwrap().first().cloned(), asks);
+            // Whole, and in no file: it stays in memory, and comes back at once.
+            assert_eq!(song.wait(), Ok(()));
+            drop(song);
+            let (song, _) = recent.find("a", true).unwrap();
+            assert!(song.is_over() && song.loaded() == Some(1.));
+        }
+    }
+
+    #[test]
+    fn a_song_is_the_same_one_for_everybody() {
+        let recent = Recent::default();
+        let (server, body) = fed();
+        let one = placed(&recent, "a", &[1], Incoming { body, length: None, part: None });
+        let (two, _) = recent.find("a", false).unwrap();
+        drop(one);
+        server.send(Some(vec![2; 499])).unwrap();
+        // With no length it is a guess, and never says that it is whole.
+        soon("nothing more came", || two.loaded() == Some(0.5));
+        server.send(Some(vec![2; 5000])).unwrap();
+        soon("nothing more came", || two.loaded() == Some(0.99));
+        drop(server);
+        assert_eq!(two.wait(), Ok(()));
+        assert_eq!((two.loaded(), two.size()), (Some(1.), Some(5500)));
+    }
+
+    #[test]
+    fn songs_that_were_left_leak_away() {
+        let recent = Recent::default();
+        let part = |len: usize| Some(parts_of(&song(len)).0);
+        // Without parts it could not go on once its connection is gone.
+        let (_server, body) = fed();
+        drop(placed(&recent, "no parts", &[1], Incoming { body, length: Some(9), part: None }));
+        assert_eq!(recent.len(), 1);
+        soon("a song that cannot go on stays", || recent.len() == 0);
+        // The one that was left longest ago makes room for the others.
+        for name in ["a", "b", "c"] {
+            let (_, body) = fed();
+            let song = placed(&recent, name, &song(400_000), Incoming { body, length: Some(500_000), part: part(500_000) });
+            drop(song);
+        }
+        soon("nothing makes room", || recent.len() == 2);
+        assert!(recent.find("a", false).is_none());
+        assert!(recent.find("b", false).is_some() && recent.find("c", false).is_some());
+        // One that broke off for good is not given out again.
+        let (server, body) = fed();
+        let broken = placed(&recent, "broken", &[1], Incoming { body, length: Some(9), part: None });
+        server.send(None).unwrap();
+        assert!(broken.wait().is_err());
+        assert!(recent.find("broken", false).is_none());
+    }
+
+    #[test]
+    fn the_table_of_places_in_a_flac_is_passed_over() {
+        // An empty stream info, a table and a last block, then sound.
+        let song = [&b"fLaC"[..], &[0, 0, 0, 2, 7, 7], &[3, 0, 0, 1, 9], &[0x84, 0, 0, 0], &[0xff; 50]].concat();
+        assert_eq!(flac_table(&song), Some(Some(10)));
+        let without = [&song[..10], &song[15..]].concat();
+        assert_eq!(flac_table(&without), Some(None));
+        assert_eq!((flac_table(&song[..9]), flac_table(b"OggS1234")), (None, None));
+        let (_server, body) = fed();
+        let arriving = Arriving::start(song.clone(), Incoming { body, length: Some(100), part: None }, None, 1 << 30, plain(), None).unwrap();
+        for piece in [1, 3, 60] {
+            let (mut reader, here) = arriving.flac_reader(Arc::default()).unwrap();
+            assert_eq!(here, song.len() as u64);
+            let mut got = vec![0; song.len()];
+            got.chunks_mut(piece).for_each(|piece| reader.read_exact(piece).unwrap());
+            assert_eq!((got[10], &got[..10], &got[11..]), (1, &song[..10], &song[11..]));
+        }
+    }
+
     #[test]
     fn a_broken_connection_is_taken_up_where_it_broke() {
         let whole = song(300_000);
         let (part, asked) = parts_of(&whole);
         let (server, body) = fed();
         let incoming = Incoming { body, length: Some(whole.len() as u64), part: Some(part) };
-        let song = Arriving::start(Vec::new(), incoming, None, 1 << 30, plain()).unwrap();
+        let song = Arriving::start(Vec::new(), incoming, None, 1 << 30, plain(), None).unwrap();
         server.send(Some(whole[..1234].to_vec())).unwrap();
         server.send(None).unwrap();
         let mut got = Vec::new();
@@ -799,7 +1158,7 @@ pub(crate) mod tests {
             *counted.lock().unwrap() += 1;
             bail!("no way there")
         });
-        let song = Arriving::start(Vec::new(), Incoming { body, length: Some(9), part: Some(part) }, None, 1 << 30, plain()).unwrap();
+        let song = Arriving::start(Vec::new(), Incoming { body, length: Some(9), part: Some(part) }, None, 1 << 30, plain(), None).unwrap();
         server.send(None).unwrap();
         assert_eq!(song.wait(), Err(Broken { why: LOST.into(), cut_short: false }));
         assert!((2..=20).contains(&*tries.lock().unwrap()), "{tries:?}");
@@ -812,11 +1171,11 @@ pub(crate) mod tests {
         // One that never said it had them, one that said so and sends none.
         for part in [None, Some(Box::new(|_| Ok(None)) as Part)] {
             let (server, body) = fed();
-            let song = Arriving::start(Vec::new(), Incoming { body, length: Some(1000), part }, None, 1 << 30, plain()).unwrap();
+            let song = Arriving::start(Vec::new(), Incoming { body, length: Some(1000), part }, None, 1 << 30, plain(), None).unwrap();
             server.send(Some(whole[..400].to_vec())).unwrap();
             server.send(None).unwrap();
             assert!(song.wait().is_err());
-            assert!(!song.can_jump());
+            assert!(!song.gives_parts());
             // What came can still be read, and then the error comes.
             let (mut reader, mut got) = (reader(&song), Vec::new());
             assert!(reader.read_to_end(&mut got).is_err());
@@ -827,7 +1186,7 @@ pub(crate) mod tests {
     #[test]
     fn nothing_more_is_fetched_for_nobody() {
         let (server, body) = fed();
-        let song = Arriving::start(vec![1], Incoming { body, length: None, part: None }, None, 1 << 30, plain()).unwrap();
+        let song = Arriving::start(vec![1], Incoming { body, length: None, part: None }, None, 1 << 30, plain(), None).unwrap();
         let other = song.clone();
         drop(song);
         server.send(Some(vec![2])).unwrap();
@@ -845,7 +1204,7 @@ pub(crate) mod tests {
     #[test]
     fn a_wait_can_be_stopped() {
         let (_server, body) = fed();
-        let song = Arriving::start(Vec::new(), Incoming { body, length: None, part: None }, None, 1 << 30, plain()).unwrap();
+        let song = Arriving::start(Vec::new(), Incoming { body, length: None, part: None }, None, 1 << 30, plain(), None).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let mut reader = song.reader(stop.clone());
         let waits = std::thread::spawn(move || reader.read(&mut [0; 4]).is_err());
@@ -865,7 +1224,7 @@ pub(crate) mod tests {
             keep: Box::new(move |whole| std::fs::write(&to, whole.as_ref()).ok().map(|()| to)),
         };
         let body: Body = Box::new(io::Cursor::new(whole.clone()));
-        let song = Arriving::start(Vec::new(), Incoming { body, length: None, part: None }, None, 1 << 30, ending).unwrap();
+        let song = Arriving::start(Vec::new(), Incoming { body, length: None, part: None }, None, 1 << 30, ending, None).unwrap();
         // Begun while it was in memory, gone on with from the file.
         let mut reader = reader(&song);
         reader.read_exact(&mut [0; 100]).unwrap();
@@ -886,7 +1245,7 @@ pub(crate) mod tests {
         let url = server.base.clone();
         let ask = move |part: Option<&str>| Ok(super::super::for_audio(agent.get(&url), true, part).call()?);
         let reply = super::super::incoming(ask(None).unwrap(), 1 << 30, ask);
-        let song = Arriving::start(Vec::new(), reply, None, 1 << 30, plain()).unwrap();
+        let song = Arriving::start(Vec::new(), reply, None, 1 << 30, plain(), None).unwrap();
         let mut got = Vec::new();
         reader(&song).read_to_end(&mut got).unwrap();
         assert!(got == whole);
@@ -896,6 +1255,6 @@ pub(crate) mod tests {
     #[test]
     fn a_length_no_song_has_is_refused() {
         let (_server, body) = fed();
-        assert!(Arriving::start(Vec::new(), Incoming { body, length: Some(1 << 40), part: None }, None, 1 << 30, plain()).is_err());
+        assert!(Arriving::start(Vec::new(), Incoming { body, length: Some(1 << 40), part: None }, None, 1 << 30, plain(), None).is_err());
     }
 }

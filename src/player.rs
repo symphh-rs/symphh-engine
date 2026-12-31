@@ -551,6 +551,19 @@ impl<S: rodio::Source> rodio::Source for RunUp<S> {
     }
 }
 
+/// Where a decoder looks in a song that may still be on its way.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Goes {
+    /// It asks for one byte after the other.
+    Onward,
+    /// It can be sent to one place from the beginning, once, and looks for that
+    /// in what is here before it asks for what has yet to come.
+    Ahead,
+    /// It can be sent to any place, and may look at the song's end as it is
+    /// opened. For a song that is whole.
+    Anywhere,
+}
+
 /// Decoded audio, ready to hand to the player.
 pub struct Audio {
     sound: Box<dyn rodio::Source + Send>,
@@ -586,7 +599,7 @@ impl Audio {
             if let Some(broken) = song.broken() {
                 return Err(anyhow!(broken.why));
             }
-            return Ok(Self::of(Self::decoder_of(song, true, Arc::default())?));
+            return Ok(Self::of(Self::decoder_of(song, Goes::Anywhere, Arc::default())?));
         }
         let ahead = Ahead::new(song)?;
         let wait = Some(ahead.wait());
@@ -598,12 +611,17 @@ impl Audio {
         self.sound
     }
 
-    /// A decoder for an arriving song. One that `jumps` may look anywhere in
-    /// the song as it is opened; the other asks for one byte after the other.
-    /// `stop` ends whatever it waits for.
-    pub(crate) fn decoder_of(song: &Arriving, jumps: bool, stop: Arc<AtomicBool>) -> Result<Box<dyn rodio::Source + Send>> {
-        let len = song.size().filter(|_| jumps);
-        Ok(Self::with_run_up(decode(song.reader(stop), len)?, song.codec()))
+    /// A decoder for an arriving song. `stop` ends whatever it waits for.
+    pub(crate) fn decoder_of(song: &Arriving, goes: Goes, stop: Arc<AtomicBool>) -> Result<Box<dyn rodio::Source + Send>> {
+        let (reader, len) = match goes {
+            Goes::Onward => (song.reader(stop), None),
+            Goes::Anywhere => (song.reader(stop), song.size()),
+            Goes::Ahead => match song.flac_reader(stop.clone()) {
+                Some((reader, here)) => (reader, Some(here)),
+                None => (song.reader(stop), None),
+            },
+        };
+        Ok(Self::with_run_up(decode(reader, len)?, song.codec()))
     }
 
     /// How long the song is, where its decoder can say.
@@ -1948,7 +1966,7 @@ mod tests {
         };
         let (server, body) = fed();
         let incoming = Incoming { body, length: None, part: None };
-        let song = Arriving::start(bytes[..44 + 48_000].to_vec(), incoming, None, 1 << 30, plain()).unwrap();
+        let song = Arriving::start(bytes[..44 + 48_000].to_vec(), incoming, None, 1 << 30, plain(), None).unwrap();
         for speed in [1., 2.] {
             let (player, mut heard) = playing_into_the_mixer(8_000);
             player.set_speed(speed);

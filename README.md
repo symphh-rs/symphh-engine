@@ -14,9 +14,13 @@ This is everything the player does that needs no window, as a Rust library:
   fetches those for headphones from
   [AutoEq](https://github.com/jaakkopasanen/AutoEq) (by Jaakko Pasanen, MIT).
 - **Songs that play while they arrive.** A song from a server begins as soon
-  as its first second is here. Going to a place that has not come yet asks the
-  server for that part, and a download that breaks off is taken up where it
-  stopped.
+  as its first second is here. It is fetched from its beginning on, so whatever
+  was heard can be gone back to at once, and `Song::loaded()` says how much of
+  it is here. A download that breaks off is taken up where it stopped.
+- **Songs that were on a moment ago.** A song that is left stays for ten
+  minutes with its download paused, up to 160 MB of them together. Asked for
+  again, it goes on from where it was. One from a server that cannot send the
+  rest by itself, such as a copy still being converted, stays for a minute.
 - **Streaming format.** A Subsonic or Jellyfin server can be asked for a
   smaller copy of a song, in Opus, AAC or MP3 at a chosen bitrate, in place of
   the song's own file.

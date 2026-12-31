@@ -10,16 +10,19 @@ pub mod coverart;
 pub mod local;
 pub mod lrclib;
 mod original;
+mod recent;
 pub mod subsonic;
 pub mod translate;
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
 pub use arriving::{Arriving, Broken};
 use arriving::Incoming;
+use recent::{Place, Recent};
 
 use crate::config::{SourceConfig, SourceKind};
 use crate::library::{Locator, SourceArtist, Track};
@@ -780,6 +783,15 @@ impl Song {
         }
     }
 
+    /// How much of it is here, from its beginning on, as a part of the whole.
+    /// `None` where that cannot be told yet.
+    pub fn loaded(&self) -> Option<f32> {
+        match self {
+            Song::File(_) => Some(1.),
+            Song::Arriving(song) => song.loaded(),
+        }
+    }
+
     /// How much memory it takes, or will take once all of it is here.
     pub fn in_memory(&self) -> usize {
         match self {
@@ -1118,6 +1130,9 @@ fn mend_mp3_tag(bytes: &mut [u8]) -> bool {
 /// song cache when `cache_mb` gives the cache's size, and otherwise stays in
 /// memory.
 ///
+/// A song that was let go of a few minutes ago is given out again with all that
+/// had come of it, and one that somebody still has is given out a second time.
+///
 /// A copy that does not come, or is no audio, gives way to the song's own
 /// file. One that comes and stops short is found when it has come to its end:
 /// [`Arriving::broken`] tells, and the program asks for the song's own file
@@ -1135,13 +1150,10 @@ pub fn song(
     let key = format!("{}\n{locator:?}", source.id);
     let own = Own::of(track);
     let fetch = |copy: Option<Conversion>| begin(source, locator, copy);
-    match cache_mb {
-        Some(limit_mb) => {
-            let dir = song_cache_dir()?;
-            song_with(&fetch, Some(Cache { dir: &dir, limit_mb, keep }), &key, copy, own)
-        }
-        None => song_with(&fetch, None, &key, copy, own),
-    }
+    static RECENT: LazyLock<Recent> = LazyLock::new(Recent::default);
+    let dir = cache_mb.map(|_| song_cache_dir()).transpose()?;
+    let cache = dir.as_deref().zip(cache_mb).map(|(dir, limit_mb)| Cache { dir, limit_mb, keep });
+    song_with(&fetch, cache, &RECENT, &key, copy, own)
 }
 
 /// The song cache as `song_with` needs it: its folder, its size in megabytes
@@ -1162,22 +1174,25 @@ fn song_name(key: &str, copy: Option<Conversion>) -> String {
     }
 }
 
-/// `song`, with the fetching and the cache handed in.
+/// `song`, with the fetching, the cache and the recent songs handed in.
 ///
 /// Playing from a file in the cache keeps a whole track's audio out of
 /// memory, and a track played again needs no download. The cache is looked
 /// in for the song's own file first, also when a copy is wanted: it costs no
-/// data and sounds better. Then for the copy, and only then is one fetched.
+/// data and sounds better. Then for the copy, then the same among the songs
+/// that were let go of a moment ago, and only then is one fetched.
 /// `own` is what the library says of the song's own file.
 fn song_with(
     fetch: &dyn Fn(Option<Conversion>) -> Result<Incoming>,
     cache: Option<Cache>,
+    recent: &Recent,
     key: &str,
     copy: Option<Conversion>,
     own: Own,
 ) -> Result<Fetched> {
+    let kept_as = || [None, copy].into_iter().take(if copy.is_some() { 2 } else { 1 });
     if let Some(cache) = &cache {
-        for kept_as in [None, copy].into_iter().take(if copy.is_some() { 2 } else { 1 }) {
+        for kept_as in kept_as() {
             let path = cache.dir.join(song_name(key, kept_as));
             let Ok(meta) = std::fs::metadata(&path) else { continue };
             if !meta.is_file() {
@@ -1193,6 +1208,12 @@ fn song_with(
             let arrived =
                 Arrived { codec: sniff(&head[..read]), bytes: meta.len(), converted: kept_as.is_some(), fell_back: false };
             return Ok(Fetched { song: Song::File(path), arrived });
+        }
+    }
+    for kept_as in kept_as() {
+        // The song's own file is not fetched on where the smaller copy is asked for.
+        if let Some((song, arrived)) = recent.find(&song_name(key, kept_as), kept_as != copy) {
+            return Ok(Fetched { song: Song::Arriving(song), arrived: Arrived { fell_back: false, ..arrived } });
         }
     }
     // What is coming, and its beginning: enough to tell what it is.
@@ -1251,8 +1272,9 @@ fn song_with(
         }
     };
     // What is the song's own file is kept as that, whatever was asked for.
+    let name = song_name(key, copy.filter(|_| converted));
     let place = cache.map(|cache| {
-        let path = cache.dir.join(song_name(key, copy.filter(|_| converted)));
+        let path = cache.dir.join(&name);
         let mut staying = cache.keep.to_vec();
         staying.push(path.clone());
         (cache.dir.to_path_buf(), path, cache.limit_mb as u64 * 1024 * 1024, staying)
@@ -1268,7 +1290,9 @@ fn song_with(
         Some(path)
     };
     let ending = arriving::Ending { mend: Box::new(mend), check: Box::new(check), keep: Box::new(keep) };
-    let song = Arriving::start(head, incoming, codec, MAX_SONG_BYTES, ending)?;
+    let expected = copy.filter(|_| converted && own.secs > 0).map(|copy| copy.kbps as u64 * 125 * own.secs as u64);
+    let place = Place { recent: recent.clone(), name, arrived: arrived.clone(), expected };
+    let song = Arriving::start(head, incoming, codec, MAX_SONG_BYTES, ending, Some(place))?;
     Ok(Fetched { song: Song::Arriving(song), arrived })
 }
 
@@ -1808,7 +1832,7 @@ mod tests {
             let length = Some(bytes.len() as u64);
             Ok(Incoming { body: Box::new(std::io::Cursor::new(bytes)), length, part: None })
         };
-        let Fetched { song, arrived } = song_with(&fetch, cache, key, copy, own)?;
+        let Fetched { song, arrived } = song_with(&fetch, cache, &Recent::default(), key, copy, own)?;
         let bytes = match &song {
             Song::File(path) => std::fs::read(path)?,
             Song::Arriving(song) => {
@@ -1965,12 +1989,12 @@ mod tests {
                 Ok(Incoming { body: Box::new(std::io::Cursor::new(bytes.clone())), length: None, part: None })
             }
         };
-        let Song::Arriving(song) = song_with(&begin(OPUS), cache(), KEY, as_opus(160), own).unwrap().song else { panic!() };
+        let Song::Arriving(song) = song_with(&begin(OPUS), cache(), &Recent::default(), KEY, as_opus(160), own).unwrap().song else { panic!() };
         assert!(song.wait().unwrap_err().cut_short);
         assert_eq!((song.file(), songs_in(&dir)), (None, Vec::new()));
         assert!(crate::player::Audio::arriving(&song).is_err());
         // The song's own file is taken as it is.
-        let Song::Arriving(song) = song_with(&begin(OPUS), cache(), KEY, None, own).unwrap().song else { panic!() };
+        let Song::Arriving(song) = song_with(&begin(OPUS), cache(), &Recent::default(), KEY, None, own).unwrap().song else { panic!() };
         assert_eq!(song.wait(), Ok(()));
         assert_eq!(songs_in(&dir).len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1981,7 +2005,7 @@ mod tests {
         let begin = |_: Option<Conversion>| {
             Ok(Incoming { body: Box::new(std::io::Cursor::new(OPUS.to_vec())), length: None, part: None })
         };
-        let got = song_with(&begin, None, KEY, as_opus(160), FLAC).unwrap();
+        let got = song_with(&begin, None, &Recent::default(), KEY, as_opus(160), FLAC).unwrap();
         assert!(got.arrived.converted && got.arrived.kbps(60).is_none());
         let Song::Arriving(song) = got.song else { panic!() };
         song.wait().unwrap();
