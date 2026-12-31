@@ -1,6 +1,6 @@
 # symphh-engine
 
-The engine of [sympHH](https://github.com/symphh-rs/symphh-player), a music
+The engine of [sympHH](https://github.com/symphh-rs/sympHH-desktop), a music
 player for local folders, Navidrome and other Subsonic servers, and Jellyfin.
 This is everything the player does that needs no window, as a Rust library:
 

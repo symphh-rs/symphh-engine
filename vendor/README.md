@@ -17,7 +17,7 @@ line of ours is marked `// sympHH:`. The files stay under the MPL, as their
 headers say.
 
 The untouched crate and the change to it are separate commits in the history
-of github.com/symphh-rs/symphh-player, where this folder came from:
+of github.com/symphh-rs/sympHH-desktop, where this folder came from:
 `git log -p -- vendor/symphonia-codec-aac` there shows only what was changed.
 
 It is checked by the tests in `src/player.rs` named for AAC, on the short
@@ -49,7 +49,7 @@ and one line in `register_enabled_codecs` in `src/lib.rs`. The files stay
 under the MPL.
 
 The untouched crate and the change to it are separate commits in the history
-of github.com/symphh-rs/symphh-player, where this folder came from:
+of github.com/symphh-rs/sympHH-desktop, where this folder came from:
 `git log -p -- vendor/symphonia` there shows only what was changed.
 
 A program that uses the engine names this folder in its own
@@ -81,9 +81,7 @@ failed it: on twelve songs, stereo, mono and 5.1, from 24 to 320 kbps, its
 output was 135 dB or more below the music away from libopus's, and it was
 faster. `opus-decoder` 0.1.1 and `opus-rs` 0.1.42 cut every sample off at
 full scale, which libopus does not do and which sympHH's levelling and
-limiter are there to deal with. The numbers are at the end of
-`docs/superpowers/plans/2026-12-30-streaming-quality.md` in the repository of
-the desktop app, github.com/symphh-rs/symphh-player.
+limiter are there to deal with.
 
 Before the pin is moved, make that comparison again: decode some loud songs
 with the new version, and with
