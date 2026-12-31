@@ -594,6 +594,11 @@ impl Audio {
     /// rest can be slow to come, or not come at all: [`Player::waiting`] and
     /// [`Player::broken_off`] tell.
     pub fn arriving(song: &Arriving) -> Result<Self> {
+        Self::arriving_unless(song, &AtomicBool::new(false))
+    }
+
+    /// The same, with an error as soon as `stop` is set.
+    pub fn arriving_unless(song: &Arriving, stop: &AtomicBool) -> Result<Self> {
         if song.is_over() {
             // Known to be no use before any of it was heard.
             if let Some(broken) = song.broken() {
@@ -601,7 +606,7 @@ impl Audio {
             }
             return Ok(Self::of(Self::decoder_of(song, Goes::Anywhere, Arc::default())?));
         }
-        let ahead = Ahead::new(song)?;
+        let ahead = Ahead::unless(song, stop)?;
         let wait = Some(ahead.wait());
         Ok(Self { sound: Box::new(ahead), wait })
     }

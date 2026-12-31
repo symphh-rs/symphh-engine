@@ -23,7 +23,7 @@ use anyhow::{Result, anyhow};
 use rodio::Source;
 
 use crate::player::{Audio, Goes};
-use crate::sources::{Arriving, Codec};
+use crate::sources::{Arriving, Codec, next_unless};
 
 /// How much sound has to be ready before a song begins, in seconds.
 const TO_BEGIN: f32 = 1.;
@@ -179,10 +179,15 @@ impl Decoding {
         if self.open(Goes::Onward).is_ok() {
             return Ok(());
         }
+        // Not for want of trying.
+        let given_up = || anyhow!(crate::sources::GIVEN_UP);
+        if self.orders.any() {
+            return Err(given_up());
+        }
         // One that says at its end what is in it, as some M4A files do. That
         // end is fetched first, or the whole song before any of it is heard.
         if !self.song.is_whole() && !self.song.gives_parts() {
-            self.song.wait().map_err(|broken| anyhow!(broken.why))?;
+            self.song.wait_unless(&self.orders.stop).ok_or_else(given_up)?.map_err(|broken| anyhow!(broken.why))?;
         }
         self.song.reach(true);
         let opened = self.open(Goes::Anywhere);
@@ -389,9 +394,14 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
-    /// Decode the song from its beginning. Waits until there is enough of it
-    /// to begin with.
+    #[cfg(test)]
     pub fn new(song: &Arriving) -> Result<Self> {
+        Self::unless(song, &AtomicBool::new(false))
+    }
+
+    /// Decode the song from its beginning. Waits until there is enough of it
+    /// to begin with, or until `stop` is set.
+    pub fn unless(song: &Arriving, stop: &AtomicBool) -> Result<Self> {
         let orders = Arc::<Orders>::default();
         let (sender, made) = sync_channel(PIECES_AHEAD);
         let (opened, says) = sync_channel(1);
@@ -413,11 +423,20 @@ impl Ahead {
                 decoding.run(sender);
             }
         })?;
-        let total = says.recv().map_err(|_| anyhow!("The song could not be decoded."))??;
+        // Lets the decoding thread go too, and with it the song.
+        let given_up = || {
+            orders.tell(|told| told.gone = true);
+            anyhow!(crate::sources::GIVEN_UP)
+        };
+        let total = match next_unless(&says, stop) {
+            None => return Err(given_up()),
+            Some(says) => says.map_err(|_| anyhow!("The song could not be decoded."))??,
+        };
 
         let (mut ready, mut last, mut secs) = (VecDeque::new(), None, 0.);
         while secs < TO_BEGIN && last.is_none() {
-            match made.recv() {
+            let Some(made) = next_unless(&made, stop) else { return Err(given_up()) };
+            match made {
                 Ok((_, Made::Sound(piece))) => {
                     secs += piece.secs();
                     ready.push_back(piece);

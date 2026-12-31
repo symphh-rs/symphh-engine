@@ -63,9 +63,8 @@ const NEAR: u64 = 256 * 1024;
 /// How long a song that nobody has any more stays, to be there if it is played
 /// again: it is one tap on "next" too many, or one step back in the queue.
 const STAYS: Duration = Duration::from_secs(10 * 60);
-/// How long its connection is kept for it, with nothing read from it. After
-/// that the rest is asked for anew if it is wanted, and a song whose server
-/// gives no parts is let go of: it could not go on.
+/// How long its connection is kept for it, with nothing read from it, where
+/// the server gives no parts. After that it is let go of: it could not go on.
 const LINE_STAYS: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(60) };
 
 /// How long to wait before each new try after a connection broke, in
@@ -134,6 +133,8 @@ struct State {
     /// Whether it stays for a while then, and its connection with it.
     stays: bool,
     line_stays: bool,
+    /// It was skipped before any of it was heard.
+    skipped: bool,
     /// It is let go of, or in the song cache: not to be had from here.
     gone: bool,
 }
@@ -179,6 +180,15 @@ impl Shared {
 
     pub fn is_whole(&self) -> bool {
         !matches!(self.state().held, Held::Coming(_))
+    }
+
+    /// Whether it is of use to keep its connection. Where the server gives
+    /// parts, the rest is asked for when the song is played again: a
+    /// connection that nothing is read from still fills up, and takes that
+    /// from the song that is on.
+    pub fn needs_line(&self) -> bool {
+        let state = self.state();
+        !state.parts && !state.skipped && matches!(state.held, Held::Coming(_))
     }
 
     /// Whether it is to stay, now that nobody has it, and its connection.
@@ -230,7 +240,7 @@ impl Handle {
             return None;
         }
         state.users += 1;
-        (state.left, state.line_stays) = (None, true);
+        (state.left, state.line_stays, state.skipped) = (None, true, false);
         shared.more.notify_all();
         drop(state);
         Some(Self { shared, recent })
@@ -318,6 +328,7 @@ impl Arriving {
             left: None,
             stays: place.is_some(),
             line_stays: true,
+            skipped: false,
             gone: false,
         };
         let shared = Arc::new(Shared { state: Mutex::new(state), more: Condvar::new() });
@@ -345,6 +356,11 @@ impl Arriving {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.handle.shared.state()
+    }
+
+    /// It was skipped before any of it was heard, so nobody will miss it.
+    pub(super) fn skip(&self) {
+        self.state().skipped = true;
     }
 
     /// Whether no more of it comes: it is whole, or broken off.
@@ -399,11 +415,19 @@ impl Arriving {
 
     /// Wait until no more of it comes.
     pub fn wait(&self) -> Result<(), Broken> {
+        self.wait_unless(&AtomicBool::new(false)).unwrap_or(Ok(()))
+    }
+
+    /// The same, or `None` once `stop` is set.
+    pub(crate) fn wait_unless(&self, stop: &AtomicBool) -> Option<Result<(), Broken>> {
         let mut state = self.state();
         while !state.over {
-            state = self.handle.shared.wait(state, Duration::from_secs(1));
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            state = self.handle.shared.wait(state, LOOK);
         }
-        state.end.clone().unwrap_or(Ok(()))
+        Some(state.end.clone().unwrap_or(Ok(())))
     }
 
     pub(crate) fn codec(&self) -> Option<Codec> {
@@ -1045,18 +1069,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whether the connection is closed. It gives another byte to see that,
+    /// as a read that waits for one cannot be ended.
+    fn hung_up(server: &Sender<Option<Vec<u8>>>, whole: &[u8], next: &std::cell::Cell<usize>) -> bool {
+        let at = next.replace(next.get() + 1);
+        server.send(Some(vec![whole[at]])).is_err()
+    }
+
     #[test]
     fn a_song_that_was_left_goes_on_where_it_was() {
         let whole = song(500_000);
-        // Asked for again at once, and after its connection was let go of.
-        for (later, asks) in [(Duration::ZERO, None), (LINE_STAYS * 2, Some(200_000..500_000))] {
+        // Where the rest can be asked for, no connection waits for that.
+        for gives_parts in [true, false] {
             let recent = Recent::default();
             let (part, asked) = parts_of(&whole);
             let (server, body) = fed();
-            let song = placed(&recent, "a", &whole[..200_000], Incoming { body, length: Some(500_000), part: Some(part) });
+            let part = Some(part).filter(|_| gives_parts);
+            let song = placed(&recent, "a", &whole[..200_000], Incoming { body, length: Some(500_000), part });
             assert_eq!(song.loaded(), Some(0.4));
             drop(song);
-            std::thread::sleep(later);
+            let next = std::cell::Cell::new(200_000);
+            if gives_parts {
+                soon("it holds on to its connection", || hung_up(&server, &whole, &next));
+            }
             assert!(asked.lock().unwrap().is_empty(), "nothing is fetched for nobody");
             assert!(recent.find("b", false).is_none() && recent.find("a", true).is_none());
             let (song, arrived) = recent.find("a", false).unwrap();
@@ -1066,13 +1101,36 @@ pub(crate) mod tests {
             let mut got = Vec::new();
             reader(&song).read_to_end(&mut got).unwrap();
             assert!(got == whole);
-            assert_eq!(asked.lock().unwrap().first().cloned(), asks);
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(asked.len(), gives_parts as usize, "{asked:?}");
+            assert!(asked.iter().all(|asked| asked.start >= 200_000 && asked.end == 500_000), "{asked:?}");
             // Whole, and in no file: it stays in memory, and comes back at once.
             assert_eq!(song.wait(), Ok(()));
             drop(song);
             let (song, _) = recent.find("a", true).unwrap();
             assert!(song.is_over() && song.loaded() == Some(1.));
         }
+    }
+
+    #[test]
+    fn a_song_that_is_skipped_before_it_sounds_goes_at_once() {
+        // The beginning of a FLAC, which says that more has to come.
+        let whole = [&b"fLaC\x00\x00\x00\x22"[..], &[0; 500]].concat();
+        let recent = Recent::default();
+        let (server, body) = fed();
+        let song = super::super::Song::Arriving(placed(&recent, "a", &whole[..20], Incoming { body, length: Some(508), part: None }));
+        let waiting = super::super::Waiting::default();
+        let stop = waiting.stop();
+        let opens = std::thread::spawn(move || song.open_unless(&stop).err().map(|err| err.to_string()));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!opens.is_finished(), "it waits for the rest");
+        let began = Instant::now();
+        drop(waiting);
+        assert_eq!(opens.join().unwrap().as_deref(), Some(super::super::GIVEN_UP));
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        let next = std::cell::Cell::new(20);
+        soon("it holds on to its connection", || hung_up(&server, &whole, &next));
+        soon("it stays", || recent.len() == 0);
     }
 
     #[test]

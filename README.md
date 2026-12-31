@@ -16,7 +16,8 @@ This is everything the player does that needs no window, as a Rust library:
 - **Songs that play while they arrive.** A song from a server begins as soon
   as its first second is here. It is fetched from its beginning on, so whatever
   was heard can be gone back to at once, and `Song::loaded()` says how much of
-  it is here. A download that breaks off is taken up where it stopped.
+  it is here. A download that breaks off is taken up where it stopped. A song
+  that is skipped before it began is given up, and its connection closed.
 - **Songs that were on a moment ago.** A song that is left stays for ten
   minutes with its download paused, up to 160 MB of them together. Asked for
   again, it goes on from where it was. One from a server that cannot send the

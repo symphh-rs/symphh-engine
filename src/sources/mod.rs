@@ -15,7 +15,9 @@ pub mod subsonic;
 pub mod translate;
 
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, sync_channel};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -820,10 +822,23 @@ impl Song {
     /// one that `is_here` it takes a moment. A file that is no song is taken
     /// out of the song cache.
     pub fn open(&self) -> Result<crate::player::Audio> {
+        self.open_unless(&AtomicBool::new(false))
+    }
+
+    /// The same for as long as the song is wanted: with `stop` set
+    /// ([`Waiting`]) this ends at once, and the song is not fetched further.
+    pub fn open_unless(&self, stop: &AtomicBool) -> Result<crate::player::Audio> {
         let opened = match self {
             Song::File(path) => crate::player::Audio::from_file(path),
-            Song::Arriving(song) => crate::player::Audio::arriving(song),
+            Song::Arriving(song) => crate::player::Audio::arriving_unless(song, stop),
         };
+        if opened.is_err() && stop.load(Ordering::Relaxed) {
+            // It may be a good one all the same.
+            if let Song::Arriving(song) = self {
+                song.skip();
+            }
+            return opened;
+        }
         if let (Err(_), Some(file)) = (&opened, self.file()) {
             let _ = std::fs::remove_file(file);
         }
@@ -1139,21 +1154,78 @@ fn mend_mp3_tag(bytes: &mut [u8]) -> bool {
 /// then. The cache is kept under its size by removing the songs played
 /// longest ago; `keep` names files that must stay (the ones playing or about
 /// to).
+///
+/// A server can take its time to answer. With `stop` set ([`Waiting`]) this
+/// returns at once, and the connection is closed when the answer comes.
 pub fn song(
     source: &SourceConfig,
     track: &Track,
     copy: Option<Conversion>,
     cache_mb: Option<u32>,
     keep: &[PathBuf],
+    stop: &Arc<AtomicBool>,
 ) -> Result<Fetched> {
-    let locator = &track.locator;
-    let key = format!("{}\n{locator:?}", source.id);
-    let own = Own::of(track);
-    let fetch = |copy: Option<Conversion>| begin(source, locator, copy);
     static RECENT: LazyLock<Recent> = LazyLock::new(Recent::default);
     let dir = cache_mb.map(|_| song_cache_dir()).transpose()?;
-    let cache = dir.as_deref().zip(cache_mb).map(|(dir, limit_mb)| Cache { dir, limit_mb, keep });
-    song_with(&fetch, cache, &RECENT, &key, copy, own)
+    let (source, locator, own) = (source.clone(), track.locator.clone(), Own::of(track));
+    let (keep, stopped) = (keep.to_vec(), stop.clone());
+    unless(stop, move || {
+        let key = format!("{}\n{locator:?}", source.id);
+        let fetch = |copy: Option<Conversion>| begin(&source, &locator, copy);
+        let cache = dir.as_deref().zip(cache_mb).map(|(dir, limit_mb)| Cache { dir, limit_mb, keep: &keep });
+        song_with(&fetch, cache, &RECENT, &key, copy, own, &stopped)
+    })
+}
+
+/// Why there is no song: nobody waits for it any more.
+pub(crate) const GIVEN_UP: &str = "This song is no longer waited for.";
+
+/// Held by whoever waits for a song. Once it is dropped, everything that was
+/// given its `stop` ends: somebody who presses "next" ten times is to get the
+/// tenth song, and not wait for the nine before it.
+#[derive(Default)]
+pub struct Waiting(Arc<AtomicBool>);
+
+impl Waiting {
+    pub fn stop(&self) -> Arc<AtomicBool> {
+        self.0.clone()
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The next thing from a channel, or `None` once `stop` is set.
+pub(crate) fn next_unless<T>(from: &Receiver<T>, stop: &AtomicBool) -> Option<Result<T, RecvError>> {
+    const LOOK_AGAIN: Duration = Duration::from_millis(20);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        match from.recv_timeout(LOOK_AGAIN) {
+            Ok(next) => return Some(Ok(next)),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Some(Err(RecvError)),
+        }
+    }
+}
+
+/// Do something that cannot be interrupted on a thread of its own, and leave
+/// it to itself once `stop` is set.
+fn unless<T: Send + 'static>(stop: &AtomicBool, what: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let (tell, told) = sync_channel(1);
+    std::thread::Builder::new().name("asking".into()).spawn(move || {
+        // Nobody may be there any more. Then it is dropped here.
+        let _ = tell.send(what());
+    })?;
+    match next_unless(&told, stop) {
+        Some(Ok(done)) => done,
+        Some(Err(_)) => bail!("The song could not be fetched."),
+        None => bail!(GIVEN_UP),
+    }
 }
 
 /// The song cache as `song_with` needs it: its folder, its size in megabytes
@@ -1181,7 +1253,9 @@ fn song_name(key: &str, copy: Option<Conversion>) -> String {
 /// in for the song's own file first, also when a copy is wanted: it costs no
 /// data and sounds better. Then for the copy, then the same among the songs
 /// that were let go of a moment ago, and only then is one fetched.
-/// `own` is what the library says of the song's own file.
+/// `own` is what the library says of the song's own file. Once `stop` is set
+/// nothing more is asked for or read.
+#[allow(clippy::too_many_arguments)]
 fn song_with(
     fetch: &dyn Fn(Option<Conversion>) -> Result<Incoming>,
     cache: Option<Cache>,
@@ -1189,7 +1263,9 @@ fn song_with(
     key: &str,
     copy: Option<Conversion>,
     own: Own,
+    stop: &AtomicBool,
 ) -> Result<Fetched> {
+    let wanted = || if stop.load(Ordering::Relaxed) { Err(anyhow!(GIVEN_UP)) } else { Ok(()) };
     let kept_as = || [None, copy].into_iter().take(if copy.is_some() { 2 } else { 1 });
     if let Some(cache) = &cache {
         for kept_as in kept_as() {
@@ -1218,18 +1294,23 @@ fn song_with(
     }
     // What is coming, and its beginning: enough to tell what it is.
     let fetch = |copy: Option<Conversion>| -> Result<(Vec<u8>, Incoming)> {
+        // A picture of some megabytes may come before the first sound.
+        const AT_ONCE: usize = 64 * 1024;
+        wanted()?;
         let mut incoming = fetch(copy)?;
         let mut head = Vec::new();
         loop {
+            wanted()?;
             let enough = head_enough(&head);
             if head.len() >= enough {
                 break;
             }
-            incoming.read_until(&mut head, enough).map_err(|err| {
+            let next = enough.min(head.len() + AT_ONCE);
+            incoming.read_until(&mut head, next).map_err(|err| {
                 log::warn!("a song stopped at its beginning: {err}");
                 anyhow!("The connection to the server was lost.")
             })?;
-            if head.len() < enough {
+            if head.len() < next {
                 break;
             }
         }
@@ -1241,6 +1322,7 @@ fn song_with(
         Some(asked) => match fetch(Some(asked)) {
             Ok(begun) if sniff(&begun.0).is_some() => begun,
             no_use => {
+                wanted()?;
                 match no_use {
                     Ok(_) => log::warn!("a copy asked for as {} was not audio; fetching the song itself", asked.codec.name()),
                     Err(err) => log::warn!("a copy asked for as {} did not come ({err:#}); fetching the song itself", asked.codec.name()),
@@ -1832,7 +1914,7 @@ mod tests {
             let length = Some(bytes.len() as u64);
             Ok(Incoming { body: Box::new(std::io::Cursor::new(bytes)), length, part: None })
         };
-        let Fetched { song, arrived } = song_with(&fetch, cache, &Recent::default(), key, copy, own)?;
+        let Fetched { song, arrived } = song_with(&fetch, cache, &Recent::default(), key, copy, own, &AtomicBool::new(false))?;
         let bytes = match &song {
             Song::File(path) => std::fs::read(path)?,
             Song::Arriving(song) => {
@@ -1989,15 +2071,51 @@ mod tests {
                 Ok(Incoming { body: Box::new(std::io::Cursor::new(bytes.clone())), length: None, part: None })
             }
         };
-        let Song::Arriving(song) = song_with(&begin(OPUS), cache(), &Recent::default(), KEY, as_opus(160), own).unwrap().song else { panic!() };
+        let Song::Arriving(song) = song_with(&begin(OPUS), cache(), &Recent::default(), KEY, as_opus(160), own, &AtomicBool::new(false)).unwrap().song else { panic!() };
         assert!(song.wait().unwrap_err().cut_short);
         assert_eq!((song.file(), songs_in(&dir)), (None, Vec::new()));
         assert!(crate::player::Audio::arriving(&song).is_err());
         // The song's own file is taken as it is.
-        let Song::Arriving(song) = song_with(&begin(OPUS), cache(), &Recent::default(), KEY, None, own).unwrap().song else { panic!() };
+        let Song::Arriving(song) = song_with(&begin(OPUS), cache(), &Recent::default(), KEY, None, own, &AtomicBool::new(false)).unwrap().song else { panic!() };
         assert_eq!(song.wait(), Ok(()));
         assert_eq!(songs_in(&dir).len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_song_nobody_waits_for_is_given_up() {
+        // While the server has yet to answer.
+        let (waiting, began) = (Waiting::default(), std::time::Instant::now());
+        let stop = waiting.stop();
+        let asks = std::thread::spawn(move || {
+            unless(&stop, || {
+                std::thread::sleep(Duration::from_secs(3));
+                Ok(())
+            })
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        drop(waiting);
+        assert_eq!(asks.join().unwrap().unwrap_err().to_string(), GIVEN_UP);
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+
+        // When it answers after that: the connection goes, and the song's own
+        // file is not asked for in place of the copy.
+        let waiting = Waiting::default();
+        let stop = waiting.stop();
+        let waiting = std::cell::Cell::new(Some(waiting));
+        let (asked, line) = (std::cell::Cell::new(0), std::cell::RefCell::new(None));
+        let begin = |_: Option<Conversion>| {
+            asked.set(asked.get() + 1);
+            drop(waiting.take());
+            let (server, body) = arriving::tests::fed();
+            *line.borrow_mut() = Some(server);
+            Ok(Incoming { body, length: None, part: None })
+        };
+        let recent = Recent::default();
+        let got = song_with(&begin, None, &recent, KEY, as_opus(160), FLAC, &stop);
+        assert_eq!(got.err().unwrap().to_string(), GIVEN_UP);
+        assert_eq!((asked.get(), recent.len()), (1, 0));
+        assert!(line.borrow().as_ref().unwrap().send(None).is_err(), "it holds on to the connection");
     }
 
     #[test]
@@ -2005,7 +2123,7 @@ mod tests {
         let begin = |_: Option<Conversion>| {
             Ok(Incoming { body: Box::new(std::io::Cursor::new(OPUS.to_vec())), length: None, part: None })
         };
-        let got = song_with(&begin, None, &Recent::default(), KEY, as_opus(160), FLAC).unwrap();
+        let got = song_with(&begin, None, &Recent::default(), KEY, as_opus(160), FLAC, &AtomicBool::new(false)).unwrap();
         assert!(got.arrived.converted && got.arrived.kbps(60).is_none());
         let Song::Arriving(song) = got.song else { panic!() };
         song.wait().unwrap();

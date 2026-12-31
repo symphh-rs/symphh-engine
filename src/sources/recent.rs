@@ -16,7 +16,8 @@ use super::{Arrived, Codec};
 /// How much memory they may take together: one long high-resolution FLAC, or
 /// four or five ordinary ones.
 const ROOM: usize = if cfg!(test) { 1_000_000 } else { 160 * 1024 * 1024 };
-/// How many of them keep their connection to the server for a moment.
+/// How many of them keep their connection to the server for a moment, of
+/// those that cannot be asked for in parts.
 const LINES: usize = 2;
 
 struct Kept {
@@ -69,10 +70,12 @@ impl Recent {
         let kept = self.kept();
         let mut left: Vec<_> = kept.iter().filter_map(|kept| kept.song.left().map(|(when, bytes)| (when, bytes, &kept.song))).collect();
         left.sort_by_key(|(when, ..)| std::cmp::Reverse(*when));
-        let mut taken = 0;
-        for (nth, (_, bytes, song)) in left.into_iter().enumerate() {
+        let (mut taken, mut lines) = (0, 0);
+        for (_, bytes, song) in left {
             taken += bytes;
-            song.keep(taken <= ROOM, nth < LINES);
+            let line = song.needs_line() && lines < LINES;
+            lines += line as usize;
+            song.keep(taken <= ROOM, line);
         }
     }
 
