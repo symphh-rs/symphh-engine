@@ -183,39 +183,85 @@ pub struct Found {
 
 /// The library's names as search sees them. Each is kept once, however many
 /// songs have it, and everything else says which of them it goes by.
+///
+/// Every letter typed goes through all of it, so it lies close together: the
+/// texts in one piece, and numbers no larger than they have to be.
 #[derive(Default)]
 struct SearchText {
-    names: Vec<Name>,
+    text: String,
+    /// The ways each name can be typed: as it is, and Chinese, Japanese and
+    /// Korean by its reading in Latin letters as well. Those of one name are
+    /// next to each other.
+    forms: Vec<Form>,
+    /// Where in `forms` each name begins.
+    names: Vec<u32>,
     /// Title, artist, album artist and album of each track the library shows.
-    tracks: Vec<[usize; 4]>,
+    tracks: Vec<[u32; 4]>,
     /// Title and artist of each album it shows.
-    albums: Vec<[usize; 2]>,
-    artists: Vec<usize>,
+    albums: Vec<[u32; 2]>,
+    artists: Vec<u32>,
 }
 
-/// The ways a name can be typed: as it is, and Chinese, Japanese and Korean
-/// by its reading in Latin letters as well.
-struct Name(Vec<Form>);
-
-/// One of them, folded (see `fold`), and the same with no spaces in it.
+/// One way to type a name, folded (see `fold`), and the same with no spaces in
+/// it: from where to where in the text.
 struct Form {
-    words: String,
-    together: String,
     letters: u64,
+    name: u32,
+    words: (u32, u32),
+    together: (u32, u32),
 }
 
-impl Form {
-    fn of(text: &str) -> Self {
-        let words = fold(text);
-        let together = words.replace(' ', "");
-        Self { letters: letters(&together), together, words }
+impl SearchText {
+    /// Take in a name that can be typed like this.
+    fn add<'a>(&mut self, typed: impl Iterator<Item = &'a str>) -> u32 {
+        let name = self.names.len() as u32;
+        self.names.push(self.forms.len() as u32);
+        for typed in typed {
+            let words = fold(typed);
+            let mut put = |text: &str| {
+                let from = self.text.len() as u32;
+                self.text.push_str(text);
+                (from, self.text.len() as u32)
+            };
+            let whole = put(&words);
+            let together = if words.contains(' ') { put(&words.replace(' ', "")) } else { whole };
+            self.forms.push(Form { letters: letters(&words), name, words: whole, together });
+        }
+        name
+    }
+
+    fn part(&self, (from, to): (u32, u32)) -> &str {
+        &self.text[from as usize..to as usize]
+    }
+
+    /// The ways to type a name.
+    fn forms_of(&self, name: u32) -> &[Form] {
+        let begins = |name: usize| self.names.get(name).map_or(self.forms.len(), |at| *at as usize);
+        &self.forms[begins(name as usize)..begins(name as usize + 1)]
+    }
+
+    /// How well a word matches each name, and whether it matches any.
+    fn scores(&self, word: &str) -> (Vec<u8>, bool) {
+        let typed = Typed::new(word);
+        let (mut scores, mut any) = (vec![0; self.names.len()], false);
+        for form in &self.forms {
+            // Each letter that is not there takes a slip.
+            if (typed.letters & !form.letters).count_ones() as usize > typed.allowed {
+                continue;
+            }
+            let score = typed.score(self.part(form.words), self.part(form.together));
+            let best = &mut scores[form.name as usize];
+            *best = score.max(*best);
+            any |= score > 0;
+        }
+        (scores, any)
     }
 }
 
 /// Which letters are in a text, a bit for each. Some share one, so it tells
 /// for sure only what is not there. That is quickly asked, and rules out most names.
 fn letters(text: &str) -> u64 {
-    text.chars().fold(0, |letters, c| letters | 1 << (c as u32 % 64))
+    text.chars().filter(|c| *c != ' ').fold(0, |letters, c| letters | 1 << (c as u32 % 64))
 }
 
 /// Text as search compares it: lower case, accents removed (so "jaa" finds
@@ -287,21 +333,14 @@ impl<'a> Typed<'a> {
         Self { word, allowed, pieces, letters: letters(word) }
     }
 
-    /// How well it matches a name, higher being better, and 0 where it
-    /// doesn't. Exact words beat the start of a word, which beats the middle
-    /// of one, which beats a near miss (a typo or two in a longer word).
-    fn score(&self, name: &Name) -> u8 {
-        name.0.iter().map(|form| self.score_in(form)).max().unwrap_or(0)
-    }
-
-    fn score_in(&self, form: &Form) -> u8 {
-        // Each letter that is not there takes a slip.
-        if (self.letters & !form.letters).count_ones() as usize > self.allowed {
-            return 0;
-        }
-        let mut words = form.words.split(' ');
+    /// How well it matches a name, given with its spaces and without, higher
+    /// being better, and 0 where it doesn't. Exact words beat the start of a
+    /// word, which beats the middle of one, which beats a near miss (a typo or
+    /// two in a longer word).
+    fn score(&self, words: &str, together: &str) -> u8 {
+        let mut words = words.split(' ');
         // Words run together ("daftpunk") or split differently count as well.
-        if form.together.contains(self.word) {
+        if together.contains(self.word) {
             let score = |word: &str| match word.strip_prefix(self.word) {
                 Some("") => 4,
                 Some(_) => 3,
@@ -319,7 +358,7 @@ impl<'a> Typed<'a> {
 
 /// What was typed, and how well each word of it matches each name.
 struct Search<'a> {
-    names: &'a [Name],
+    text: &'a SearchText,
     /// All of it folded, and the same with no spaces in it.
     query: String,
     together: String,
@@ -329,30 +368,43 @@ struct Search<'a> {
 impl Search<'_> {
     /// How well the words match these names of one thing: as well as the worst
     /// of them matches the best name for it. 0 if one matches none.
-    fn fit<'n>(&self, names: impl Iterator<Item = &'n usize> + Clone) -> u8 {
-        let best = |scores: &Vec<u8>| names.clone().map(|name| scores[*name]).max().unwrap_or(0);
+    fn fit(&self, names: &[u32], artist: u32) -> u8 {
+        let best = |scores: &Vec<u8>| names.iter().fold(scores[artist as usize], |best, name| best.max(scores[*name as usize]));
         self.scores.iter().map(best).min().unwrap_or(0)
     }
 
     /// More than any word can score, for a name that is what was typed or
     /// begins with it. 0 for others.
-    fn whole(&self, name: usize) -> u8 {
-        let begins = |form: &Form| match form.together.strip_prefix(self.together.as_str()) {
+    fn whole(&self, name: u32) -> u8 {
+        let begins = |form: &Form| match self.text.part(form.together).strip_prefix(self.together.as_str()) {
             Some("") => 6,
             Some(_) => 5,
             None => 0,
         };
-        self.names[name].0.iter().map(begins).max().unwrap_or(0)
+        self.text.forms_of(name).iter().map(begins).max().unwrap_or(0)
+    }
+
+    /// Whether all that was typed stands in a name just like that.
+    fn as_typed(&self, name: u32) -> bool {
+        // Then each word of it does, which is known already. One that a word
+        // begins with is there for sure.
+        let least = self.scores.iter().map(|scores| scores[name as usize]).min().unwrap_or(0);
+        match (least, self.scores.len()) {
+            (0 | 1, _) => false,
+            (3.., 1) => true,
+            _ => self.text.forms_of(name).iter().any(|form| self.text.part(form.words).contains(&self.query)),
+        }
     }
 }
 
 /// The places in `scores`, without those of 0: the highest first, and equal
 /// ones in the library's own order.
 fn best_first(scores: impl Iterator<Item = u32>) -> Vec<usize> {
-    let mut found: Vec<(u32, usize)> =
-        scores.enumerate().filter(|(_, score)| *score > 0).map(|(place, score)| (score, place)).collect();
-    found.sort_by_key(|(score, place)| (std::cmp::Reverse(*score), *place));
-    found.into_iter().map(|(_, place)| place).collect()
+    let mut found: Vec<(u32, u32)> =
+        scores.zip(0..).filter(|(score, _)| *score > 0).collect();
+    // It keeps the order of equal ones.
+    found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    found.into_iter().map(|(_, place)| place as usize).collect()
 }
 
 impl Library {
@@ -554,13 +606,12 @@ impl Library {
     fn search_text(&self) -> &SearchText {
         self.search_text.get_or_init(|| {
             let mut text = SearchText::default();
-            let mut known: HashMap<(&str, bool), usize> = HashMap::new();
-            let SearchText { names, tracks, albums, artists } = &mut text;
-            let mut name = |text, japanese| {
-                *known.entry((text, japanese)).or_insert_with(|| {
-                    let reading = crate::romanize::romanize(text, japanese);
-                    names.push(Name([Some(text), reading.as_deref()].into_iter().flatten().map(Form::of).collect()));
-                    names.len() - 1
+            let (mut tracks, mut albums, mut artists) = (Vec::new(), Vec::new(), Vec::new());
+            let mut known: HashMap<(&str, bool), u32> = HashMap::new();
+            let mut name = |name, japanese| {
+                *known.entry((name, japanese)).or_insert_with(|| {
+                    let reading = crate::romanize::romanize(name, japanese);
+                    text.add([Some(name), reading.as_deref()].into_iter().flatten())
                 })
             };
             // Kana anywhere on the track means its kanji are Japanese, not
@@ -580,7 +631,7 @@ impl Library {
             for artist in &self.artists {
                 artists.push(name(&artist.name, artist.albums.iter().any(|album| in_kana[*album])));
             }
-            text
+            SearchText { tracks, albums, artists, ..text }
         })
     }
 
@@ -606,39 +657,59 @@ impl Library {
             return Found::default();
         }
         let text = self.search_text();
-        let scores = query.split(' ').map(|word| {
-            let typed = Typed::new(word);
-            text.names.iter().map(|name| typed.score(name)).collect()
-        });
-        let search = Search { names: &text.names, scores: scores.collect(), together: query.replace(' ', ""), query };
-        let track = |names: &[usize; 4]| {
-            let [title, artist, album_artist, album] = *names;
+        let mut scores = Vec::new();
+        for word in query.split(' ') {
+            let (each, any) = text.scores(word);
+            // All have to be found.
+            if !any {
+                return Found::default();
+            }
+            scores.push(each);
+        }
+        let search = Search { text, scores, together: query.replace(' ', ""), query };
+        let track = |names: &[u32; 4]| {
+            let [title, artist, album_artist, album] = names.map(|name| name as usize);
             let mut total = 0;
             for scores in &search.scores {
                 // A match in the title counts most, then the artist, then the album.
                 let fields = [(scores[title], 3), (scores[artist].max(scores[album_artist]), 2), (scores[album], 1)];
-                let found = fields.into_iter().filter(|(score, _)| *score > 0);
-                let Some(best) = found.map(|(score, weight)| u32::from(score) * 10 + weight).max() else { return 0 };
+                let best = fields.map(|(score, weight)| if score > 0 { u32::from(score) * 10 + weight } else { 0 });
+                let best = best[0].max(best[1]).max(best[2]);
+                if best == 0 {
+                    return 0;
+                }
                 total += best;
             }
             // The whole query appearing as typed is the strongest sign.
-            let as_typed = text.names[title].0.iter().any(|form| form.words.contains(&search.query));
-            if as_typed { total + 20 } else { total }
+            if search.as_typed(names[0]) { total + 20 } else { total }
         };
         // What all songs of an album are found by, their artist among it.
-        let by_songs = |album: usize, names: &[usize]| {
-            let song = |song: &usize| search.fit(names.iter().chain(&text.tracks[*song][1..2]));
-            self.albums[album].tracks.iter().map(song).min().unwrap_or(0)
+        let by_songs = |album: usize, names: &[u32]| {
+            let (mut least, mut last) = (None, None);
+            for song in &self.albums[album].tracks {
+                let artist = text.tracks[*song][1];
+                // Most albums have a single one.
+                if last.replace(artist) != Some(artist) {
+                    let fit = search.fit(names, artist);
+                    least = Some(least.map_or(fit, |least| fit.min(least)));
+                }
+                if least == Some(0) {
+                    break;
+                }
+            }
+            least.unwrap_or(0)
         };
-        let album = |(place, names): (usize, &[usize; 2])| {
-            let [title, artist] = names.map(|name| u32::from(search.whole(name)));
+        let album = |(place, names): (usize, &[u32; 2])| {
             match u32::from(by_songs(place, names)) {
                 0 => 0,
                 // By its title before another by its artist.
-                fit => (2 * title + 1).max(2 * artist).max(2 * fit),
+                fit => {
+                    let [title, artist] = names.map(|name| u32::from(search.whole(name)));
+                    (2 * title + 1).max(2 * artist).max(2 * fit)
+                }
             }
         };
-        let artist = |(place, name): (usize, &usize)| {
+        let artist = |(place, name): (usize, &u32)| {
             let fit = self.artists[place].albums.iter().map(|album| by_songs(*album, &[*name])).min().unwrap_or(0);
             if fit == 0 { 0 } else { u32::from(fit.max(search.whole(*name))) }
         };
@@ -1395,6 +1466,107 @@ mod tests {
         assert_eq!((titles("か"), titles("が")), (vec!["かき"], vec!["がき"]));
         // A syllable of Korean is found before it is finished.
         assert_eq!((titles("하"), titles("한글")), (vec!["한글"], vec!["한글"]));
+    }
+
+    /// A library of made-up words, some in other scripts, and the words.
+    fn made_up(songs: usize) -> (Library, Vec<String>) {
+        let mut state = 7u32;
+        let mut pick = move |of: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as usize % of
+        };
+        const PARTS: [&str; 14] = ["lo", "mi", "ra", "ven", "tor", "sha", "el", "ni", "ast", "er", "ing", "é", "か", "火"];
+        let words: Vec<String> = (0..songs / 4).map(|_| (0..1 + pick(5)).map(|_| PARTS[pick(14)]).collect()).collect();
+        let mut name = || (0..1 + pick(3)).map(|_| words[pick(words.len())].as_str()).collect::<Vec<_>>().join([" ", "-", "'"][pick(3)]);
+        let artists: Vec<String> = (0..songs / 20).map(|_| name()).collect();
+        let song = |n: usize| {
+            let (album, artist) = (n / 8, &artists[n / 8 % artists.len()]);
+            let by = if n % 9 == 0 { &artists[n % artists.len()] } else { artist };
+            let named = Track { album_artist: artist.clone(), ..track(by, &words[album], n as u32 % 8, "", n as i64) };
+            Track { title: name(), ..named }
+        };
+        (Library::build((0..songs).map(song).collect()), words)
+    }
+
+    /// What `found` is to give, worked out with no regard to the time it takes.
+    fn found_slowly(lib: &Library, words: &str) -> Found {
+        let (text, query) = (lib.search_text(), fold(words));
+        let together = query.replace(' ', "");
+        let forms = |name: u32| text.forms_of(name).iter().map(|form| (text.part(form.words), text.part(form.together)));
+        let score = |word: &str, name: u32| {
+            let allowed = [0, 0, 0, 0, 0, 1, 1, 1, 1].get(word.chars().count()).copied().unwrap_or(2);
+            let of = |(words, together): (&str, &str)| {
+                let each = words.split(' ').map(|other| match other.strip_prefix(word) {
+                    Some("") => 4,
+                    Some(_) => 3,
+                    None if together.contains(word) => 2,
+                    None => slips(word, other, allowed).is_some() as u32,
+                });
+                each.max().unwrap()
+            };
+            forms(name).map(of).max().unwrap()
+        };
+        let each = |rate: &dyn Fn(&str) -> u32| query.split(' ').map(rate).collect::<Vec<u32>>();
+        let track = |names: &[u32; 4]| {
+            let found = each(&|word| {
+                let weighed = [(0, 3), (1, 2), (2, 2), (3, 1)].map(|(name, weight)| (score(word, names[name]), weight));
+                weighed.into_iter().filter(|(score, _)| *score > 0).map(|(score, weight)| score * 10 + weight).max().unwrap_or(0)
+            });
+            let as_typed = forms(names[0]).any(|(words, _)| words.contains(&query));
+            if found.contains(&0) { 0 } else { found.iter().sum::<u32>() + if as_typed { 20 } else { 0 } }
+        };
+        let by_songs = |album: usize, names: &[u32]| {
+            let song = |song: &usize| {
+                let names = [names, &[text.tracks[*song][1]]].concat();
+                each(&|word| names.iter().map(|name| score(word, *name)).max().unwrap()).into_iter().min().unwrap()
+            };
+            lib.albums[album].tracks.iter().map(song).min().unwrap()
+        };
+        let whole = |name: u32| {
+            let begins = |(_, name): (&str, &str)| if name == together { 6 } else if name.starts_with(&together) { 5 } else { 0 };
+            forms(name).map(begins).max().unwrap()
+        };
+        let album = |(place, [title, artist]): (usize, &[u32; 2])| match by_songs(place, &[*title, *artist]) {
+            0 => 0,
+            fit => (2 * whole(*title) + 1).max(2 * whole(*artist)).max(2 * fit),
+        };
+        let artist = |(place, name): (usize, &u32)| {
+            let fit = lib.artists[place].albums.iter().map(|album| by_songs(*album, &[*name])).min().unwrap();
+            if fit == 0 { 0 } else { fit.max(whole(*name)) }
+        };
+        let in_order = |scores: Vec<u32>| {
+            let mut places: Vec<usize> = (0..scores.len()).filter(|place| scores[*place] > 0).collect();
+            places.sort_by_key(|place| (std::cmp::Reverse(scores[*place]), *place));
+            places
+        };
+        Found {
+            artists: in_order(text.artists.iter().enumerate().map(artist).collect()),
+            albums: in_order(text.albums.iter().enumerate().map(album).collect()),
+            tracks: in_order(text.tracks.iter().map(track).collect()),
+        }
+    }
+
+    /// All that makes search quick changes neither the hits nor their order.
+    #[test]
+    fn search_finds_the_same_by_its_short_cuts() {
+        let (lib, words) = made_up(400);
+        let whole: Vec<&String> = words.iter().take(60).collect();
+        let begun = |n: usize| whole[n].chars().take(1 + n % 4).collect::<String>();
+        let mistyped = |n: usize| whole[n].chars().enumerate().map(|(i, c)| if i == n % 7 { 'x' } else { c }).collect::<String>();
+        let mut asked: Vec<String> = whole.iter().map(|word| word.to_string()).collect();
+        for n in 0..whole.len() {
+            let other = whole[(n + 7) % whole.len()];
+            asked.extend([begun(n), mistyped(n), format!("{} {other}", begun(n)), format!("{other}{}", whole[n]), format!("{} a {}", begun(n), mistyped(n))]);
+        }
+        asked.extend(lib.tracks.iter().step_by(9).map(|track| track.title.clone()));
+        asked.extend(["ka", "ka lo", "か", "zzz", "lo zzz"].map(String::from));
+        let mut hits = 0;
+        for words in &asked {
+            let found = lib.found(words);
+            hits += found.artists.len().min(1) + found.albums.len().min(1) + found.tracks.len().min(1);
+            assert_eq!(found, found_slowly(&lib, words), "{words:?}");
+        }
+        assert!(hits > asked.len(), "{hits} of {}", asked.len());
     }
 
     #[test]
