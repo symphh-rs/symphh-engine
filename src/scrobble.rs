@@ -5,7 +5,8 @@
 //! the rule Last.fm set, and the one Navidrome's own player goes by.
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use crate::config::SourceConfig;
 use crate::library::{Locator, Track, TrackKey};
@@ -13,6 +14,21 @@ use crate::sources::PlayReport;
 
 /// This much of a track heard counts as played, however long the track is.
 const LONG_ENOUGH: Duration = Duration::from_secs(4 * 60);
+
+/// A server works out for itself where a song that plays has got to. Once
+/// that is wrong by more than this, it is told again.
+const ASTRAY: Duration = Duration::from_millis(500);
+/// But not more often than this.
+const TELL_AGAIN: Duration = Duration::from_secs(1);
+
+/// What a server was last told of a song.
+#[derive(Clone, Copy)]
+struct Told {
+    at: Duration,
+    sounding: bool,
+    speed: f32,
+    when: Instant,
+}
 
 /// The listening to one track of a server, from when it started to sound.
 pub struct Listening {
@@ -28,13 +44,15 @@ pub struct Listening {
     heard: Duration,
     /// Whether it has been said that the track counts as played.
     counted: bool,
+    /// What its server takes to be so.
+    told: Option<Told>,
 }
 
 impl Listening {
     /// A track starts to sound, `at` this point in it, `now` in milliseconds
     /// since 1970.
     pub fn begin(track: &Track, at: Duration, now: u64) -> Self {
-        Self { track: track.key(), secs: track.secs, started: now, at, heard: Duration::ZERO, counted: false }
+        Self { track: track.key(), secs: track.secs, started: now, at, heard: Duration::ZERO, counted: false, told: None }
     }
 
     /// Whether there is a server to tell about it. A file on this computer
@@ -75,44 +93,70 @@ impl Listening {
         self.reached(Duration::from_secs(self.secs as u64))
     }
 
-    fn seconds_in(&self) -> u32 {
-        self.at.as_secs() as u32
+    /// The server was told just now where the track stands, and whether it
+    /// sounds at all, at this speed.
+    pub fn said(&mut self, sounding: bool, speed: f32, now: Instant) {
+        self.told = Some(Told { at: self.at, sounding, speed, when: now });
+    }
+
+    /// Whether the server, going by what it was told, has the track at
+    /// another place than it is at: it was moved by hand, had to wait for more
+    /// of itself, or goes at another speed. `still` puts that right.
+    pub fn astray(&self, position: Duration, sounding: bool, now: Instant) -> bool {
+        let Some(told) = self.told else { return false };
+        let since = now.saturating_duration_since(told.when);
+        if since < TELL_AGAIN {
+            return false;
+        }
+        let there = if told.sounding { told.at + since.mul_f32(told.speed) } else { told.at };
+        sounding != told.sounding || there.abs_diff(position) > ASTRAY
     }
 
     pub fn started(&self) -> PlayReport {
-        PlayReport::Started { at: self.seconds_in() }
+        PlayReport::Started { at: self.at }
     }
 
     /// It was paused, or goes on after a pause.
     pub fn paused(&self, paused: bool) -> PlayReport {
-        PlayReport::Paused { at: self.seconds_in(), paused }
+        PlayReport::Paused { at: self.at, paused }
     }
 
     /// Nothing has changed since the server was last told.
     pub fn still(&self, paused: bool) -> PlayReport {
-        PlayReport::Still { at: self.seconds_in(), paused }
+        PlayReport::Still { at: self.at, paused }
     }
 
     /// It is over: it ended, or something else was put on.
     pub fn over(&self) -> PlayReport {
-        PlayReport::Stopped { at: self.seconds_in() }
+        PlayReport::Stopped { at: self.at }
     }
 }
 
-/// A source, a song of it, what to say, and whether the song plays as a copy
-/// its server converts.
-type Job = (SourceConfig, Locator, PlayReport, bool);
+/// Something to tell a server.
+struct Job {
+    source: SourceConfig,
+    song: Locator,
+    what: PlayReport,
+    /// Whether the song plays as a copy its server converts.
+    converted: bool,
+    speed: f32,
+    /// When this was so.
+    since: Instant,
+}
 
 /// Sends what servers are to be told, one thing after another in the order
 /// given, away from the main thread: a server that is slow holds nothing up.
 pub struct Reporter {
     jobs: mpsc::Sender<Job>,
+    speed: Cell<f32>,
 }
 
 impl Reporter {
     pub fn start() -> Self {
-        Self::sending_with(|(source, locator, what, converted)| {
-            if let Err(err) = crate::sources::report(&source, &locator, what, converted) {
+        Self::sending_with(|job| {
+            // It may have waited for others before it: the song went on.
+            let what = job.what.later(job.since.elapsed().mul_f32(job.speed));
+            if let Err(err) = crate::sources::report(&job.source, &job.song, what, job.converted, job.speed) {
                 log::warn!("telling a server what is playing: {err:#}");
             }
         })
@@ -128,11 +172,17 @@ impl Reporter {
         if let Err(err) = sender {
             log::warn!("servers will not be told what is playing: {err}");
         }
-        Self { jobs }
+        Self { jobs, speed: Cell::new(1.) }
+    }
+
+    /// The speed songs are played at from now on, 1.0 being their own.
+    pub fn set_speed(&self, speed: f32) {
+        self.speed.set(speed);
     }
 
     pub fn tell(&self, source: &SourceConfig, locator: &Locator, what: PlayReport, converted: bool) {
-        let _ = self.jobs.send((source.clone(), locator.clone(), what, converted));
+        let (source, song, speed) = (source.clone(), locator.clone(), self.speed.get());
+        let _ = self.jobs.send(Job { source, song, what, converted, speed, since: Instant::now() });
     }
 }
 
@@ -217,10 +267,10 @@ mod tests {
     fn a_track_that_ran_out_is_over_at_its_end() {
         let mut listening = listening(100);
         assert_eq!(listening.reached(at(98.7)), PLAYED);
-        assert_eq!(listening.over(), PlayReport::Stopped { at: 98 });
+        assert_eq!(listening.over(), PlayReport::Stopped { at: at(98.7) });
         // The last look at the player came a moment before the end.
         assert_eq!(listening.ended(), None);
-        assert_eq!(listening.over(), PlayReport::Stopped { at: 100 });
+        assert_eq!(listening.over(), PlayReport::Stopped { at: at(100.) });
 
         // One so short that it ran out before a look found it half heard.
         let mut short = self::listening(3);
@@ -234,15 +284,53 @@ mod tests {
         let track = song(serde_json::json!({"Jellyfin": "i1"}), 100);
         let mut listening = Listening::begin(&track, at(30.), NOW);
         assert_eq!(listening.track, track.key());
-        assert_eq!(listening.started(), PlayReport::Started { at: 30 });
+        assert_eq!(listening.started(), PlayReport::Started { at: at(30.) });
         assert_eq!(listening.reached(at(42.9)), None);
-        assert_eq!(listening.paused(true), PlayReport::Paused { at: 42, paused: true });
-        assert_eq!(listening.paused(false), PlayReport::Paused { at: 42, paused: false });
-        assert_eq!(listening.still(true), PlayReport::Still { at: 42, paused: true });
-        assert_eq!(listening.over(), PlayReport::Stopped { at: 42 });
+        assert_eq!(listening.paused(true), PlayReport::Paused { at: at(42.9), paused: true });
+        assert_eq!(listening.paused(false), PlayReport::Paused { at: at(42.9), paused: false });
+        assert_eq!(listening.still(true), PlayReport::Still { at: at(42.9), paused: true });
+        assert_eq!(listening.over(), PlayReport::Stopped { at: at(42.9) });
         // Half of it heard, counted from where it was taken up.
         assert_eq!(listening.reached(at(79.9)), None);
         assert_eq!(listening.reached(at(80.)), PLAYED);
+    }
+
+    #[test]
+    fn a_report_that_waited_is_brought_up_to_date() {
+        let by = at(0.3);
+        assert_eq!(PlayReport::Started { at: at(1.) }.later(by), PlayReport::Started { at: at(1.) + by });
+        let still = |secs: f32, paused| PlayReport::Still { at: at(secs), paused };
+        assert_eq!(still(1., false).later(by), PlayReport::Still { at: at(1.) + by, paused: false });
+        // Nothing moves on that does not play.
+        for unmoved in [still(1., true), PlayReport::Stopped { at: at(1.) }, PlayReport::Played { started: NOW }] {
+            assert_eq!(unmoved.later(by), unmoved);
+        }
+    }
+
+    #[test]
+    fn notices_when_the_server_has_the_track_at_another_place() {
+        let start = Instant::now();
+        let mut listening = listening(100);
+        assert!(!listening.astray(at(50.), true, start + at(9.)), "it was told nothing");
+        listening.said(true, 1., start);
+        // It plays on as the server takes it to.
+        assert!(!listening.astray(at(10.3), true, start + at(10.)));
+        // It was moved, or stood still for want of more.
+        assert!(listening.astray(at(40.), true, start + at(10.)));
+        assert!(listening.astray(at(9.), true, start + at(10.)));
+        assert!(listening.astray(at(10.), false, start + at(10.)), "it is silent");
+        // Several moves in a row are told once they are done with.
+        assert!(!listening.astray(at(40.), true, start + at(0.9)));
+        // At another speed the two part sooner or later.
+        assert!(!listening.astray(at(1.9), true, start + at(1.5)));
+        assert!(listening.astray(at(3.75), true, start + at(3.)));
+        listening.moved_to(at(4.));
+        listening.said(true, 1.25, start + at(3.));
+        assert!(!listening.astray(at(16.5), true, start + at(13.)));
+        // What is paused stays where it is.
+        listening.said(false, 1.25, start + at(13.));
+        assert!(!listening.astray(at(4.), false, start + at(60.)));
+        assert!(listening.astray(at(30.), false, start + at(60.)));
     }
 
     #[test]
@@ -259,25 +347,26 @@ mod tests {
     #[test]
     fn reports_go_out_one_after_another_in_the_order_given() {
         let (sent, arrived) = mpsc::channel();
-        let reporter = Reporter::sending_with(move |(source, locator, what, _): Job| {
+        let reporter = Reporter::sending_with(move |job: Job| {
             // The first takes its time: the ones after it wait their turn.
-            if what == (PlayReport::Started { at: 0 }) {
+            if job.what == (PlayReport::Started { at: at(0.) }) {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = sent.send((source.id, locator, what, std::thread::current().id()));
+            let _ = sent.send((job.source.id, job.song, job.what, job.speed, std::thread::current().id()));
         });
         let source: SourceConfig = serde_json::from_value(serde_json::json!({
             "id": "src", "kind": {"type": "subsonic", "url": "https://m.example", "username": "me"},
         }))
         .unwrap();
         let song = Locator::Subsonic("s1".into());
-        let told = [PlayReport::Started { at: 0 }, PlayReport::Played { started: NOW }, PlayReport::Stopped { at: 100 }];
+        let told = [PlayReport::Started { at: at(0.) }, PlayReport::Played { started: NOW }, PlayReport::Stopped { at: at(100.) }];
+        reporter.set_speed(1.5);
         for what in told {
             reporter.tell(&source, &song, what, false);
         }
         for what in told {
-            let (id, locator, got, thread) = arrived.recv_timeout(Duration::from_secs(5)).expect("a report");
-            assert_eq!((id.as_str(), &locator, got), ("src", &song, what));
+            let (id, locator, got, speed, thread) = arrived.recv_timeout(Duration::from_secs(5)).expect("a report");
+            assert_eq!((id.as_str(), &locator, got, speed), ("src", &song, what, 1.5));
             assert_ne!(thread, std::thread::current().id(), "not on the thread that asked");
         }
     }

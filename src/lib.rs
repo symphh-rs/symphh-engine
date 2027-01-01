@@ -33,6 +33,7 @@
 //!   [`player::Player`] says more.
 
 mod ahead;
+pub mod along;
 pub mod artist;
 pub mod audio_info;
 pub mod autoeq;
