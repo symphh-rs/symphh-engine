@@ -58,6 +58,13 @@ fn turns() -> MutexGuard<'static, Option<Turns>> {
     TURNS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+impl Turns {
+    fn next(&mut self, path: PathBuf) -> Turn {
+        self.count += 1;
+        Turn { path, nth: self.count }
+    }
+}
+
 impl Turn {
     /// Whether nothing newer was done with the file. The file stays as it is
     /// until the answer is dropped, and this is what was done with it last.
@@ -99,10 +106,7 @@ fn remove_halves(path: &Path, all: bool) {
 /// written somewhere else. So one that is written late does not take the place
 /// of a newer one, nor bring back the file of a source that is gone.
 pub fn turn(dir: &Path, source_id: &str) -> Turn {
-    let mut turns = turns();
-    let turns = turns.get_or_insert_default();
-    turns.count += 1;
-    Turn { path: file(dir, source_id), nth: turns.count }
+    turns().get_or_insert_default().next(file(dir, source_id))
 }
 
 /// Write a source down, whole or not at all. False if there was something
@@ -134,21 +138,35 @@ pub fn load(dir: &Path, source_id: &str) -> Option<Shelf> {
         .inspect_err(|err| {
             // Where it is at fault, and not what is there.
             log::warn!("{} is damaged (line {}, column {})", path.display(), err.line(), err.column());
-            if let Err(err) = std::fs::rename(&path, broken(&path)) {
-                log::warn!("it could not be set aside: {err}");
-            }
+            set_aside(&path, &bytes);
         })
         .ok()
+}
+
+/// Move a file out of the way that had these bytes in it, unless another was
+/// saved in its place since.
+fn set_aside(path: &Path, bytes: &[u8]) {
+    // None is given its name until this is done.
+    let _held = turns();
+    if std::fs::read(path).is_ok_and(|now| now == bytes)
+        && let Err(err) = std::fs::rename(path, broken(path))
+    {
+        log::warn!("{} could not be set aside: {err}", path.display());
+    }
 }
 
 /// Remove what is kept of a source: when it is removed, and when other
 /// libraries of it are chosen, as it is then of the old ones. What has yet to
 /// be saved with an earlier `turn` is not saved any more.
 pub fn forget(dir: &Path, source_id: &str) {
-    let turn = turn(dir, source_id);
-    let _done = turn.take();
-    remove_halves(&turn.path, true);
-    for path in [broken(&turn.path), turn.path.clone()] {
+    // Held until all is gone, so that a turn asked for meanwhile comes after
+    // this: what is saved with it, as when the source is read again, stays.
+    let mut turns = turns();
+    let turns = turns.get_or_insert_default();
+    let Turn { path, nth } = turns.next(file(dir, source_id));
+    turns.done.insert(path.clone(), nth);
+    remove_halves(&path, true);
+    for path in [broken(&path), path] {
         match std::fs::remove_file(&path) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => log::warn!("removing {}: {err}", path.display()),
             _ => {}
@@ -319,6 +337,40 @@ mod tests {
         assert!(save(&other, &shelf(1)).unwrap());
         assert!(save(&turn(&dir, "src-1"), &shelf(4)).unwrap());
         assert_eq!(load(&dir, "src-1").unwrap().tracks.len(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// As when other libraries of a source are chosen, and it is read again at once.
+    #[test]
+    fn what_is_saved_while_the_old_is_forgotten_is_not_lost() {
+        let dir = folder("meanwhile");
+        let kept = shelf(1);
+        for _ in 0..100 {
+            let begin = std::sync::Barrier::new(2);
+            let (nth, saved) = std::thread::scope(|scope| {
+                let saving = scope.spawn(|| {
+                    begin.wait();
+                    let turn = turn(&dir, "src-1");
+                    (turn.nth, save(&turn, &kept).expect("its unfinished file is its own"))
+                });
+                begin.wait();
+                forget(&dir, "src-1");
+                saving.join().unwrap()
+            });
+            // The last turn of the two is the one that counts.
+            let last = turns().as_ref().unwrap().done[&file(&dir, "src-1")];
+            assert_eq!(saved && last == nth, load(&dir, "src-1").is_some());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_was_saved_since_is_not_set_aside_for_a_damaged_one() {
+        let dir = folder("since");
+        assert!(save(&turn(&dir, "src-1"), &shelf(2)).unwrap());
+        // Read before that was saved, and made sense of only now.
+        set_aside(&file(&dir, "src-1"), b"{");
+        assert_eq!(load(&dir, "src-1").unwrap().tracks.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
