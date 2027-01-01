@@ -2,7 +2,7 @@
 //! says, and what is changing the sound. Plain text worked out from the
 //! song, the settings and what the player reports, apart from the drawing.
 
-use crate::channels::{Plan, paired, plan};
+use crate::channels::{Crossfeed, Plan, paired, plan};
 use crate::config::{Levelled, Levelling, Playback};
 use crate::library::Track;
 use crate::equaliser::Band;
@@ -111,14 +111,15 @@ pub fn report(facts: &Facts) -> Report {
     let tone_runs = |band: &Band| band_runs(band.hz, band.gain, song_rate);
     let tone = effects.tone().iter().any(tone_runs);
     let preamp = effects.preamp != 0.;
-    // Balance, Mono and the stereo width act on the left and right a song ends
-    // up as, and a mono song is one sound already. A song of unknown channels
-    // counts as touched.
+    // Balance, Mono, the stereo width and the crossfeed act on the left and
+    // right a song ends up as, and a mono song is one sound already. A song of
+    // unknown channels counts as touched.
     let pair = song_channels.is_none_or(|song| paired(song, output.channels));
     let balance = effects.balance != 0. && pair;
     let sides = pair && song_channels.is_none_or(|song| song > 1);
     let mono = effects.mono && sides;
     let width = effects.width != 1. && sides && !mono;
+    let feeding = effects.crossfeed != Crossfeed::Off && sides && !mono && effects.width != 0.;
     let speed = playback.speed != 1.;
     let resampling = song_rate.is_some_and(|rate| rate != output.rate);
     // What sympHH does to bring the song's channels to the output's. A song
@@ -138,6 +139,7 @@ pub fn report(facts: &Facts) -> Report {
         (tone, "bass and treble"),
         (preamp, "pre-amp"),
         (width, "stereo width"),
+        (feeding, "crossfeed"),
         (balance, "balance"),
         (mono, "mono"),
         (speed, "speed"),
@@ -227,6 +229,12 @@ pub fn report(facts: &Facts) -> Report {
         Some((song, Plan::ToMono)) => format!("{} mixed to mono", headed(channel_words(song))),
         Some((song, Plan::FirstTwo)) => format!("First two of {song} channels"),
     };
+    let crossfeed = match effects.crossfeed {
+        Crossfeed::Off => None,
+        Crossfeed::Light => Some("Light"),
+        Crossfeed::Medium => Some("Medium"),
+        Crossfeed::Strong => Some("Strong"),
+    };
     let limiter = match format!("{:.1}", snapshot.held_db) {
         _ if !limiting => "Idle".into(),
         // It has acted, so it never reads as nothing.
@@ -240,7 +248,7 @@ pub fn report(facts: &Facts) -> Report {
         lines: [
             Some(Line { name: "Levelling", value: levelling, dim: gain == 0. }),
             Some(Line { name: "Equaliser", value: equaliser, dim: !equalising }),
-            // This and the width are only there when they are set.
+            // This, the width and the crossfeed are only there when they are set.
             (effects.bass != 0. || effects.treble != 0.).then(|| Line {
                 name: "Bass and treble",
                 value: [effects.bass, effects.treble].map(decibels).join(DOT),
@@ -248,6 +256,7 @@ pub fn report(facts: &Facts) -> Report {
             }),
             Some(Line { name: "Pre-amp", value: decibels(effects.preamp), dim: !preamp }),
             (effects.width != 1.).then(|| Line { name: "Stereo width", value: percent(effects.width), dim: !width }),
+            crossfeed.map(|strength| Line { name: "Crossfeed", value: strength.into(), dim: !feeding }),
             Some(Line {
                 name: "Balance, mono, speed",
                 value: if others.is_empty() { OFF.into() } else { others.join(DOT) },
@@ -866,6 +875,36 @@ mod tests {
         }
         case.snapshot.output.channels = 2;
         assert_eq!(case.report().changed, ["stereo width", "channels"]);
+    }
+
+    #[test]
+    fn the_crossfeed_is_told_of_when_it_is_set() {
+        let mut case = untouched();
+        assert!(case.report().stages[1].lines.iter().all(|line| line.name != "Crossfeed"));
+        for (crossfeed, word) in
+            [(Crossfeed::Light, "Light"), (Crossfeed::Medium, "Medium"), (Crossfeed::Strong, "Strong")]
+        {
+            case.playback.effects.crossfeed = crossfeed;
+            let report = case.report();
+            assert_eq!(report.changed, ["crossfeed"]);
+            assert_eq!(says(&report.stages[1], "Crossfeed"), lit(word));
+        }
+        // Where the sides are the same, or are not known, it has nothing to do.
+        case.playback.effects.mono = true;
+        assert_eq!(case.report().changed, ["mono"]);
+        assert_eq!(says(&case.report().stages[1], "Crossfeed"), dim("Strong"));
+        (case.playback.effects.mono, case.playback.effects.width) = (false, 0.);
+        assert_eq!(case.report().changed, ["stereo width"]);
+        case.playback.effects.width = 1.;
+        for (song, output) in [(1, 2), (6, 6)] {
+            case.snapshot.song = Some((48_000, song));
+            case.snapshot.output.channels = output;
+            let report = case.report();
+            assert!(report.changed.is_empty(), "{song} on {output}: {:?}", report.changed);
+            assert_eq!(says(&report.stages[1], "Crossfeed"), dim("Strong"));
+        }
+        case.snapshot.output.channels = 2;
+        assert_eq!(case.report().changed, ["crossfeed", "channels"]);
     }
 
     #[test]

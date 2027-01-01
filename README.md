@@ -6,12 +6,12 @@ This is everything the player does that needs no window, as a Rust library:
 
 - **Sources and the library.** Reading folders and servers, one library across
   them, search, covers, playlists a server keeps.
-- **The sound.** Decoding, an equaliser, bass and treble, stereo width, volume
-  levelling from ReplayGain, crossfade, gapless playback, a resampler, a
-  limiter, and the mix of surround songs down to stereo. Songs play at a
-  quarter to four times their speed, at their own pitch (with
-  [timestretch](https://github.com/robmorgan/timestretch-rs)) or with the
-  pitch moving along. Opus is played too, stereo, mono and surround.
+- **The sound.** Decoding, an equaliser, bass and treble, stereo width,
+  crossfeed for headphones, volume levelling from ReplayGain, crossfade,
+  gapless playback, a resampler, a limiter, and the mix of surround songs down
+  to stereo. Songs play at a quarter to four times their speed, at their own
+  pitch (with [timestretch](https://github.com/robmorgan/timestretch-rs)) or
+  with the pitch moving along. Opus is played too, stereo, mono and surround.
 - **The equaliser.** Ten fixed bands, or up to forty that stand anywhere as
   peaks and shelves. It reads profiles made for Equalizer APO, and finds and
   fetches those for headphones from

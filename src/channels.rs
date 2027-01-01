@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::player::{Effects, Shared};
+use crate::player::{Effects, Glide, Shared};
 
 /// How far a mix is turned down to make room for its channels adding up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -31,6 +31,34 @@ pub struct Surround {
     pub level: MixLevel,
     /// Mix the LFE channel in too.
     pub lfe: bool,
+}
+
+/// How much each ear hears of the other side, for headphones: from
+/// loudspeakers it hears both. Saved with the settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Crossfeed {
+    Light,
+    Medium,
+    Strong,
+    /// Also what this version has no name for.
+    #[default]
+    #[serde(other)]
+    Off,
+}
+
+impl Crossfeed {
+    /// How much of what sets the sides apart changes sides. An ear hears the
+    /// other side's bass that many decibels below its own side's.
+    fn share(self) -> f32 {
+        let below: f32 = match self {
+            Self::Off => return 0.,
+            Self::Light => 9.5,
+            Self::Medium => 6.,
+            Self::Strong => 4.5,
+        };
+        1. / (1. + 10f32.powf(below / 20.))
+    }
 }
 
 /// What is done to a song's channels on their way to the output's.
@@ -75,7 +103,8 @@ pub fn carrying(song: u16, output: u16) -> u16 {
 }
 
 /// Whether a song of `song` channels reaches an output of `output` as a left
-/// and a right, which is what Balance, Mono and the stereo width act on.
+/// and a right, which is what Balance, Mono, the stereo width and the
+/// crossfeed act on.
 pub fn paired(song: u16, output: u16) -> bool {
     // A song passed on channel for channel to more than two has no such pair:
     // which of the output's channels is on which side is not known.
@@ -165,19 +194,26 @@ struct Asked {
     balance: f32,
     /// How far apart the sides are: 0.0 (the same) to 2.0, 1.0 as they came.
     width: f32,
+    crossfeed: Crossfeed,
 }
 
 impl Asked {
     fn of(effects: &Effects) -> Self {
         // A balance that is not a number is none.
         let balance = if effects.balance.is_nan() { 0. } else { effects.balance.clamp(-1., 1.) };
-        Self { surround: effects.surround, mono: effects.mono, balance, width: effects.width }
+        let Effects { surround, mono, width, crossfeed, .. } = *effects;
+        Self { surround, mono, balance, width, crossfeed }
+    }
+
+    /// How loud the left and the right are. Balance only ever turns one down.
+    fn levels(&self) -> [f32; 2] {
+        [(1. - self.balance).min(1.), (1. + self.balance).min(1.)]
     }
 }
 
 /// What each of the output's channels takes of each of the song's: `output`
 /// rows of `song` shares. They go into `shares`, in the room it has: the audio
-/// thread may not ask for more.
+/// thread may not ask for more. The crossfeed and Balance come after this.
 fn share_out(song: u16, output: u16, asked: Asked, shares: &mut Vec<f32>) {
     let (from, to) = (song as usize, output as usize);
     shares.clear();
@@ -203,11 +239,10 @@ fn share_out(song: u16, output: u16, asked: Asked, shares: &mut Vec<f32>) {
             let (middle, apart) = ((left + right) / 2., (left - right) / 2. * asked.width);
             (left, right) = (middle + apart, middle - apart);
         }
-        // Balance only ever turns a side down, and comes after the others.
         // Which of the output's channels is which speaker is not known past
         // the first two, so the rest stay silent.
-        shares[channel] = left * (1. - asked.balance).min(1.);
-        shares[from + channel] = right * (1. + asked.balance).min(1.);
+        shares[channel] = left;
+        shares[from + channel] = right;
     }
 }
 
@@ -235,11 +270,71 @@ fn routes(shares: &[f32], from: usize) -> impl Iterator<Item = Route> {
 /// How long a change of the mix's settings, of Balance, Mono or the stereo
 /// width takes, in seconds.
 const GLIDE: f32 = 0.05;
+/// How long a change of the crossfeed takes, in seconds.
+const FEED_GLIDE: f32 = 0.03;
+/// How much later a sound from one side is at the other ear, in seconds.
+const LATER: f32 = 0.0003;
+/// Above this many Hz it is duller there, as the head is in the way.
+const DULLER: f32 = 700.;
+
+/// The crossfeed: what each side has more than the other goes over to the
+/// other ear in part, later and duller, and that part is taken from its own
+/// side. So the bass stays as loud as it was, and what is the same on both
+/// sides is not touched, as nothing goes over.
+struct Feed {
+    share: Glide,
+    /// By how much the right was above the left, for the time the way takes.
+    late: Vec<f32>,
+    at: usize,
+    dull: f64,
+    /// How far `dull` goes with one frame towards what arrives.
+    pace: f64,
+}
+
+impl Feed {
+    fn new(rate: u32) -> Self {
+        let frames = (LATER * rate as f32).round().max(1.) as usize;
+        let pace = 1. - (-std::f64::consts::TAU * f64::from(DULLER) / f64::from(rate)).exp();
+        Self { share: Glide::at(0.), late: vec![0.; frames], at: 0, dull: 0., pace }
+    }
+
+    /// Forget what is on its way.
+    fn clear(&mut self) {
+        self.late.fill(0.);
+        self.dull = 0.;
+    }
+
+    /// Head for another share, to be there in so many frames.
+    fn to(&mut self, share: f32, frames: u32) {
+        if self.share.is_at(0.) {
+            self.clear();
+        }
+        self.share.to(share, frames);
+    }
+
+    /// Pass on one frame, of which the first two channels are the sides.
+    fn pass(&mut self, frame: &mut [f32]) {
+        if self.share.is_at(0.) {
+            return;
+        }
+        let arrives = std::mem::replace(&mut self.late[self.at], frame[1] - frame[0]);
+        self.at = (self.at + 1) % self.late.len();
+        self.dull += self.pace * (f64::from(arrives) - self.dull);
+        // Numbers this small are slow to reckon with, and nothing is heard of them.
+        if self.dull.abs() < 1e-30 {
+            self.dull = 0.;
+        }
+        let over = self.share.step() * self.dull as f32;
+        frame[0] += over;
+        frame[1] -= over;
+    }
+}
 
 /// A source in the output's channel count, whatever its own, with the stereo
-/// width, Mono and Balance applied to its left and right. It comes after the resampler, which so
-/// converts a mono song once and still sees the song as decoded, and before
-/// the limiter, since a mix is where sound can go over.
+/// width, Mono, the crossfeed and Balance applied to its left and right. It
+/// comes after the resampler, which so converts a mono song once and still
+/// sees the song as decoded, and before the limiter, since a mix is where
+/// sound can go over.
 pub struct Fit<S> {
     source: S,
     /// The output's channel count.
@@ -256,6 +351,11 @@ pub struct Fit<S> {
     goal: Vec<f32>,
     left: u32,
     routes: Vec<Route>,
+    /// Whether the first two of the output's channels are a left and a right.
+    pair: bool,
+    feed: Feed,
+    /// How loud those two are after it, for Balance.
+    levels: [Glide; 2],
     /// One frame as it was read, the frame made of it, and how much of that
     /// has been given.
     read: Vec<f32>,
@@ -267,6 +367,7 @@ impl<S: rodio::Source> Fit<S> {
     pub fn new(source: S, to: rodio::ChannelCount, shared: Arc<Shared>) -> Self {
         let mut seen = u64::MAX;
         let asked = shared.newer(&mut seen, Asked::of).unwrap_or_else(|| Asked::of(&Effects::default()));
+        let feed = Feed::new(source.sample_rate().get());
         Self {
             source,
             to: to.get() as usize,
@@ -278,6 +379,9 @@ impl<S: rodio::Source> Fit<S> {
             goal: Vec::new(),
             left: 0,
             routes: Vec::new(),
+            pair: false,
+            feed,
+            levels: [1., 1.].map(Glide::at),
             read: Vec::new(),
             frame: Vec::new(),
             given: 0,
@@ -308,12 +412,25 @@ impl<S: rodio::Source> Fit<S> {
             self.left = 0;
             self.routes.clear();
             self.routes.extend(routes(&self.goal, from));
+            self.pair = paired(from as u16, self.to as u16);
+            self.feed.share = Glide::at(asked.crossfeed.share());
+            self.levels = asked.levels().map(Glide::at);
         } else if asked != self.asked {
+            let rate = self.source.sample_rate().get() as f32;
+            let frames = |secs: f32| (secs * rate).round().max(1.) as u32;
+            if asked.crossfeed != self.asked.crossfeed {
+                self.feed.to(asked.crossfeed.share(), frames(FEED_GLIDE));
+            }
+            if asked.balance != self.asked.balance {
+                for (level, goal) in self.levels.iter_mut().zip(asked.levels()) {
+                    level.to(goal, frames(GLIDE));
+                }
+            }
             self.asked = asked;
             share_out(from as u16, self.to as u16, asked, &mut self.goal);
             // A setting that means nothing to this song changes nothing for it.
             if self.goal != self.shares {
-                self.left = (GLIDE * self.source.sample_rate().get() as f32).round().max(1.) as u32;
+                self.left = frames(GLIDE);
                 // On the way every channel is added up, also one that was or will be a plain copy.
                 self.routes.fill(Route::Mix);
             }
@@ -336,6 +453,12 @@ impl<S: rodio::Source> Fit<S> {
                 Route::Copy(channel) => self.read[*channel],
                 Route::Mix => row.iter().zip(&self.read).map(|(share, sample)| share * sample).sum(),
             });
+        }
+        if self.pair {
+            self.feed.pass(&mut self.frame);
+            for (sample, level) in self.frame.iter_mut().zip(&mut self.levels) {
+                *sample *= level.step();
+            }
         }
         true
     }
@@ -387,6 +510,7 @@ impl<S: rodio::Source> rodio::Source for Fit<S> {
         // rodio may seek in the middle of a frame. What is left of it goes, but
         // `given` stays, so that the next sample is for the channel whose turn it is.
         self.frame.clear();
+        self.feed.clear();
         Ok(())
     }
 }
@@ -649,6 +773,150 @@ mod tests {
         assert!(step < 0.0002, "{step}");
         // As it came again, bit for bit.
         assert!(out[28_800 + 4_800..].chunks(2).all(|frame| frame == [0.5, 0.3]));
+    }
+
+    fn fed(crossfeed: Crossfeed) -> Effects {
+        Effects { crossfeed, ..Effects::default() }
+    }
+
+    const STRENGTHS: [(Crossfeed, f32); 3] = [(Crossfeed::Light, 9.5), (Crossfeed::Medium, 6.), (Crossfeed::Strong, 4.5)];
+
+    /// A tone that is on the left alone, for half a second.
+    fn on_the_left(hz: f32, rate: u32) -> SamplesBuffer {
+        let wave = |i: u32| 0.5 * (i as f32 * std::f32::consts::TAU * hz / rate as f32).sin();
+        let samples: Vec<f32> = (0..rate / 2).flat_map(|i| [wave(i), 0.]).collect();
+        SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(rate).unwrap(), samples)
+    }
+
+    /// How loud each side is once the sound has settled, in decibels against
+    /// the tone of `on_the_left`.
+    fn loudness(out: &[f32]) -> [f32; 2] {
+        [0, 1].map(|side| {
+            let settled = out.chunks(2).skip(out.len() / 4).map(|frame| f64::from(frame[side]).powi(2));
+            let mean = settled.sum::<f64>() / (out.len() / 4) as f64;
+            (10. * (mean / 0.125).log10()) as f32
+        })
+    }
+
+    #[test]
+    fn the_crossfeed_brings_a_side_to_the_other_ear_duller() {
+        for rate in [44_100, 48_000, 88_200, 96_000, 192_000] {
+            for (crossfeed, below) in STRENGTHS {
+                let heard = |hz: f32| -> Vec<f32> { fit_with(on_the_left(hz, rate), 2, fed(crossfeed)).collect() };
+                let what = format!("{crossfeed:?} at {rate} Hz");
+                // The bass is that far below, and both sides together have as much of it as the one had.
+                let out = heard(50.);
+                let [left, right] = loudness(&out);
+                assert!((left - right - below).abs() < 0.3, "{what}: {left}, {right}");
+                for (got, was) in out.chunks(2).zip(on_the_left(50., rate).collect::<Vec<_>>().chunks(2)) {
+                    assert!((got[0] + got[1] - was[0]).abs() < 1e-6, "{what}: {got:?} of {was:?}");
+                }
+                // Higher up there is less and less of it, and its own side is nearly as it was.
+                let bass = right;
+                for (hz, less) in [(1_000., 4.8), (5_000., 17.2)] {
+                    let [left, right] = loudness(&heard(hz));
+                    assert!((bass - right - less).abs() < 1., "{what}, a tone of {hz}: {right}, not {less} under {bass}");
+                    assert!((-0.1..1.8).contains(&left), "{what}, a tone of {hz}: {left}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_crossfeed_brings_a_side_to_the_other_ear_later() {
+        for (rate, later) in [(44_100, 13), (48_000, 14), (96_000, 29), (192_000, 58)] {
+            let samples = [1., 0.].repeat(1_000);
+            let song = SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(rate).unwrap(), samples);
+            let out: Vec<f32> = fit_with(song, 2, fed(Crossfeed::Medium)).collect();
+            let reached = out.chunks(2).position(|frame| frame[1] != 0.);
+            assert_eq!(reached, Some(later), "at {rate} Hz");
+            assert!(out[..2 * later].chunks(2).all(|frame| frame == [1., 0.]), "at {rate} Hz");
+        }
+    }
+
+    #[test]
+    fn the_crossfeed_leaves_what_is_the_same_on_both_sides() {
+        for (crossfeed, _) in STRENGTHS {
+            // Bit for bit, and so as loud: a mono song, and a stereo one that is the same on both.
+            let song = noise(2_000);
+            let both: Vec<f32> = song.iter().flat_map(|sample| [*sample; 2]).collect();
+            let out: Vec<f32> = fit_with(buffer(1, song.clone()), 2, fed(crossfeed)).collect();
+            assert!(bits(&out) == bits(&both), "{crossfeed:?}");
+            let out: Vec<f32> = fit_with(buffer(2, both.clone()), 2, fed(crossfeed)).collect();
+            assert!(bits(&out) == bits(&both), "{crossfeed:?}");
+            // With Mono, or no width at all, nothing is left for it.
+            let song = noise(4_000);
+            for made_one in [as_one(), wide(0.)] {
+                let plain: Vec<f32> = fit_with(buffer(2, song.clone()), 2, made_one.clone()).collect();
+                let out: Vec<f32> = fit_with(buffer(2, song.clone()), 2, Effects { crossfeed, ..made_one }).collect();
+                assert!(bits(&out) == bits(&plain), "{crossfeed:?}");
+            }
+            // And where there is no left and right, there is none.
+            for (channels, to) in [(6, 6), (2, 1)] {
+                let plain: Vec<f32> = fit_with(buffer(channels, noise(6_000)), to, Effects::default()).collect();
+                let out: Vec<f32> = fit_with(buffer(channels, noise(6_000)), to, fed(crossfeed)).collect();
+                assert!(bits(&out) == bits(&plain), "{crossfeed:?}, {channels} to {to}");
+            }
+        }
+    }
+
+    #[test]
+    fn balance_comes_after_the_crossfeed() {
+        let song = noise(4_000);
+        let heard = |balance: f32| -> Vec<f32> {
+            fit_with(buffer(2, song.clone()), 2, Effects { balance, ..fed(Crossfeed::Strong) }).collect()
+        };
+        let (even, left) = (heard(0.), heard(-1.));
+        assert!(even.chunks(2).zip(left.chunks(2)).all(|(even, left)| left[0] == even[0] && left[1] == 0.));
+    }
+
+    #[test]
+    fn the_crossfeed_glides_in_and_out() {
+        let shared = Arc::new(Shared::default());
+        let song: Vec<f32> = on_the_left(100., RATE).collect::<Vec<_>>().repeat(4);
+        let mut fitted = Fit::new(buffer(2, song.clone()), NonZero::new(2).unwrap(), shared.clone());
+        let mut out: Vec<f32> = Vec::new();
+        for crossfeed in [Crossfeed::Off, Crossfeed::Strong, Crossfeed::Light, Crossfeed::Off] {
+            shared.set(&fed(crossfeed));
+            out.extend(fitted.by_ref().take(2 * 9_600));
+        }
+        // No step larger than the tone's own and a little for the glide.
+        for side in [0, 1] {
+            let heard: Vec<f32> = out.chunks(2).map(|frame| frame[side]).collect();
+            let step = heard.windows(2).fold(0f32, |most, pair| most.max((pair[1] - pair[0]).abs()));
+            assert!(step < 0.5 * std::f32::consts::TAU * 100. / RATE as f32 + 0.0004, "side {side}: {step}");
+        }
+        // Untouched before it is switched on, and again 30 ms after it is off.
+        let off = 2 * (3 * 9_600 + 1_440);
+        assert!(bits(&out[..2 * 9_600]) == bits(&song[..2 * 9_600]));
+        assert!(out[off - 200..off - 100].iter().any(|sample| *sample != 0.));
+        assert!(bits(&out[off..]) == bits(&song[off..4 * 2 * 9_600]));
+        assert!(out[2 * 9_600..off].chunks(2).any(|frame| frame[1].abs() > 0.1));
+    }
+
+    #[test]
+    fn a_seek_leaves_nothing_of_the_crossfeed_behind() {
+        let song: Vec<f32> = [1., 0.].repeat(RATE as usize / 2).into_iter().chain(vec![0.; RATE as usize]).collect();
+        let mut fitted = fit_with(buffer(2, song), 2, fed(Crossfeed::Strong));
+        assert!(fitted.by_ref().take(4_800).last().unwrap() > 0.3);
+        fitted.try_seek(Duration::from_millis(750)).unwrap();
+        assert!(fitted.all(|sample| sample == 0.));
+    }
+
+    #[test]
+    fn a_crossfeed_that_is_not_known_is_off() {
+        let read = |text: &str| serde_json::from_str::<Effects>(text).unwrap().crossfeed;
+        assert_eq!(read(r#"{"width":1.5}"#), Crossfeed::Off);
+        assert_eq!(read(r#"{"crossfeed":"overwhelming"}"#), Crossfeed::Off);
+        for (crossfeed, word) in [
+            (Crossfeed::Off, r#""off""#),
+            (Crossfeed::Light, r#""light""#),
+            (Crossfeed::Medium, r#""medium""#),
+            (Crossfeed::Strong, r#""strong""#),
+        ] {
+            assert_eq!(serde_json::to_string(&crossfeed).unwrap(), word);
+            assert_eq!(read(&format!(r#"{{"crossfeed":{word}}}"#)), crossfeed);
+        }
     }
 
     #[test]

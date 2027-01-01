@@ -3,7 +3,7 @@
 //! Sound goes decoder (on a thread of its own while the song is still
 //! arriving, see `ahead`) → `Dsp` (levelling, equaliser, bass and treble) →
 //! `Resample` (to the output's rate) → `Fit` (to the output's channels; stereo
-//! width, mono, balance) → `Stretch` (another speed at the same pitch) →
+//! width, mono, crossfeed, balance) → `Stretch` (another speed at the same pitch) →
 //! `Limit` (nothing over full volume) → `Faded` (the deck's fade, and its dip)
 //! → `Tap` (copy for the visualiser) → `Faded` (the volume) → one of the decks
 //! → the output device.
@@ -31,7 +31,7 @@ use rodio::{DeviceSinkBuilder, DeviceSinkError, DeviceTrait as _, MixerDeviceSin
 use serde::{Deserialize, Serialize};
 
 use crate::ahead::{Ahead, Wait};
-use crate::channels::{Fit, Surround, carrying};
+use crate::channels::{Crossfeed, Fit, Surround, carrying};
 use crate::equaliser::{Band, Biquad, MOST, MOST_FILTERS};
 use crate::limiter::{Held, Limit};
 use crate::resample::{Layout, Resample, Resampling};
@@ -84,6 +84,8 @@ pub struct Effects {
     /// How far apart left and right are: 0.0 (the same on both) to `WIDEST`,
     /// 1.0 being as they came. Mono leaves nothing for it to do.
     pub width: f32,
+    /// How much each ear hears of the other side. For headphones.
+    pub crossfeed: Crossfeed,
     /// How songs at another rate than the output's are converted.
     pub resampling: Resampling,
     /// How songs with more than two channels are mixed down.
@@ -103,6 +105,7 @@ impl Default for Effects {
             balance: 0.,
             mono: false,
             width: 1.,
+            crossfeed: Crossfeed::Off,
             resampling: Resampling::default(),
             surround: Surround::default(),
         }
@@ -261,7 +264,7 @@ const GAIN_GLIDE: f32 = 0.05;
 const CROSSING: f32 = 0.03;
 
 /// A factor on its way to another one, a little with every frame.
-struct Glide {
+pub(crate) struct Glide {
     now: f32,
     goal: f32,
     /// Frames it still takes. Counted, so that it gets there even when a step
@@ -270,18 +273,23 @@ struct Glide {
 }
 
 impl Glide {
-    fn at(level: f32) -> Self {
+    pub(crate) fn at(level: f32) -> Self {
         Self { now: level, goal: level, left: 0 }
     }
 
+    /// Whether it is at `level` and stays there.
+    pub(crate) fn is_at(&self, level: f32) -> bool {
+        self.left == 0 && self.now == level
+    }
+
     /// Head for `goal`, to be there in so many frames.
-    fn to(&mut self, goal: f32, frames: u32) {
+    pub(crate) fn to(&mut self, goal: f32, frames: u32) {
         self.goal = goal;
         self.left = frames;
     }
 
     /// The factor one frame on.
-    fn step(&mut self) -> f32 {
+    pub(crate) fn step(&mut self) -> f32 {
         if self.left > 0 {
             self.now += (self.goal - self.now) / self.left as f32;
             self.left -= 1;
@@ -2326,6 +2334,7 @@ mod tests {
                 ten_bands(true, 9.),
                 Effects { bands: full.clone(), balance: 0.5, bass: 3., treble: 3., ..a_shelf() },
                 Effects { width: 2., mono: false, ..a_shelf() },
+                Effects { crossfeed: Crossfeed::Strong, ..a_shelf() },
                 Effects { mono: true, ..a_shelf() },
                 Effects::default(),
             ] {
