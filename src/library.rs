@@ -166,25 +166,72 @@ pub struct Library {
     pub recent_tracks: Vec<usize>,
     /// Album indices, newest first.
     pub recent_albums: Vec<usize>,
-    /// What search looks through for each track; worked out on the first search.
-    search_text: std::sync::OnceLock<Vec<SearchText>>,
+    /// What search looks through; worked out on the first search.
+    search_text: std::sync::OnceLock<SearchText>,
 }
 
-/// A track's words as search sees them: folded (see `fold`), with a reading
-/// in Latin letters added for Chinese, Japanese and Korean.
+/// What a search found, each kind with the best first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    /// Indices into `Library::artists`.
+    pub artists: Vec<usize>,
+    /// Indices into `Library::albums`.
+    pub albums: Vec<usize>,
+    /// Indices into `Library::tracks`.
+    pub tracks: Vec<usize>,
+}
+
+/// The library's names as search sees them. Each is kept once, however many
+/// songs have it, and everything else says which of them it goes by.
+#[derive(Default)]
 struct SearchText {
-    title: String,
-    artist: String,
-    album: String,
+    names: Vec<Name>,
+    /// Title, artist, album artist and album of each track the library shows.
+    tracks: Vec<[usize; 4]>,
+    /// Title and artist of each album it shows.
+    albums: Vec<[usize; 2]>,
+    artists: Vec<usize>,
+}
+
+/// The ways a name can be typed: as it is, and Chinese, Japanese and Korean
+/// by its reading in Latin letters as well.
+struct Name(Vec<Form>);
+
+/// One of them, folded (see `fold`), and the same with no spaces in it.
+struct Form {
+    words: String,
+    together: String,
+    letters: u64,
+}
+
+impl Form {
+    fn of(text: &str) -> Self {
+        let words = fold(text);
+        let together = words.replace(' ', "");
+        Self { letters: letters(&together), together, words }
+    }
+}
+
+/// Which letters are in a text, a bit for each. Some share one, so it tells
+/// for sure only what is not there. That is quickly asked, and rules out most names.
+fn letters(text: &str) -> u64 {
+    text.chars().fold(0, |letters, c| letters | 1 << (c as u32 % 64))
 }
 
 /// Text as search compares it: lower case, accents removed (so "jaa" finds
-/// "Jää"), and punctuation turned into spaces (so "dont stop" finds "Don't Stop").
+/// "Jää"), and punctuation turned into spaces (so "dont stop" finds "Don't
+/// Stop"). Full-width letters are as good as others.
 pub(crate) fn fold(text: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::{UnicodeNormalization, char::compose, char::is_combining_mark};
     let mut out = String::with_capacity(text.len());
     for c in text.nfkd() {
-        if unicode_normalization::char::is_combining_mark(c) || c == '\'' || c == '\u{2019}' {
+        // The voicing marks of kana are no accents: か and が are two letters.
+        if matches!(c, '\u{3099}' | '\u{309A}') && let Some(voiced) = out.chars().last().and_then(|kana| compose(kana, c)) {
+            out.pop();
+            out.push(voiced);
+            continue;
+        }
+        if is_combining_mark(c) || c == '\'' || c == '\u{2019}' {
             continue;
         }
         if c.is_alphanumeric() {
@@ -215,35 +262,97 @@ fn slips(a: &str, b: &str, most: usize) -> Option<usize> {
     (row[b.len()] <= most).then_some(row[b.len()])
 }
 
-/// How well one typed word matches a field, higher being better; `None` when
-/// it doesn't. Exact words beat the start of a word, which beats the middle
-/// of one, which beats a near miss (a typo or two in a longer word).
-fn word_score(word: &str, field: &str) -> Option<u32> {
-    let mut best = None;
-    for candidate in field.split(' ') {
-        let score = if candidate == word {
-            Some(4)
-        } else if candidate.starts_with(word) {
-            Some(3)
-        } else if candidate.contains(word) {
-            Some(2)
-        } else {
-            // One slip in a word of five letters or more, two from nine.
-            // Shorter words have to be right: too many others are one letter away.
-            let allowed = match word.chars().count() {
-                0..=4 => 0,
-                5..=8 => 1,
-                _ => 2,
-            };
-            (allowed > 0 && slips(word, candidate, allowed).is_some()).then_some(1)
+/// A word as it was typed.
+struct Typed<'a> {
+    word: &'a str,
+    /// How many slips are forgiven in it: one from five letters on, two from
+    /// nine. Shorter words have to be right: too many others are one letter away.
+    allowed: usize,
+    /// The word in one piece more than that. With no more slips in it, one of
+    /// them is as it should be, and the first and the last in their places.
+    pieces: Vec<&'a str>,
+    letters: u64,
+}
+
+impl<'a> Typed<'a> {
+    fn new(word: &'a str) -> Self {
+        let starts: Vec<usize> = word.char_indices().map(|(at, _)| at).collect();
+        let allowed = match starts.len() {
+            0..=4 => 0,
+            5..=8 => 1,
+            _ => 2,
         };
-        best = best.max(score);
+        let cut = |n: usize| starts.get(n * starts.len() / (allowed + 1)).copied().unwrap_or(word.len());
+        let pieces = (0..=allowed).map(|n| &word[cut(n)..cut(n + 1)]).collect();
+        Self { word, allowed, pieces, letters: letters(word) }
     }
-    // Words run together ("daftpunk") or split differently still count.
-    if best.is_none() && field.replace(' ', "").contains(word) {
-        best = Some(2);
+
+    /// How well it matches a name, higher being better, and 0 where it
+    /// doesn't. Exact words beat the start of a word, which beats the middle
+    /// of one, which beats a near miss (a typo or two in a longer word).
+    fn score(&self, name: &Name) -> u8 {
+        name.0.iter().map(|form| self.score_in(form)).max().unwrap_or(0)
     }
-    best
+
+    fn score_in(&self, form: &Form) -> u8 {
+        // Each letter that is not there takes a slip.
+        if (self.letters & !form.letters).count_ones() as usize > self.allowed {
+            return 0;
+        }
+        let mut words = form.words.split(' ');
+        // Words run together ("daftpunk") or split differently count as well.
+        if form.together.contains(self.word) {
+            let score = |word: &str| match word.strip_prefix(self.word) {
+                Some("") => 4,
+                Some(_) => 3,
+                None => 2,
+            };
+            return words.map(score).max().unwrap_or(2);
+        }
+        let [first, middle @ .., last] = self.pieces.as_slice() else { return 0 };
+        let may_be = |word: &str| {
+            word.starts_with(first) || word.ends_with(last) || middle.iter().any(|piece| word.contains(piece))
+        };
+        words.any(|word| may_be(word) && slips(self.word, word, self.allowed).is_some()) as u8
+    }
+}
+
+/// What was typed, and how well each word of it matches each name.
+struct Search<'a> {
+    names: &'a [Name],
+    /// All of it folded, and the same with no spaces in it.
+    query: String,
+    together: String,
+    scores: Vec<Vec<u8>>,
+}
+
+impl Search<'_> {
+    /// How well the words match these names of one thing: as well as the worst
+    /// of them matches the best name for it. 0 if one matches none.
+    fn fit<'n>(&self, names: impl Iterator<Item = &'n usize> + Clone) -> u8 {
+        let best = |scores: &Vec<u8>| names.clone().map(|name| scores[*name]).max().unwrap_or(0);
+        self.scores.iter().map(best).min().unwrap_or(0)
+    }
+
+    /// More than any word can score, for a name that is what was typed or
+    /// begins with it. 0 for others.
+    fn whole(&self, name: usize) -> u8 {
+        let begins = |form: &Form| match form.together.strip_prefix(self.together.as_str()) {
+            Some("") => 6,
+            Some(_) => 5,
+            None => 0,
+        };
+        self.names[name].0.iter().map(begins).max().unwrap_or(0)
+    }
+}
+
+/// The places in `scores`, without those of 0: the highest first, and equal
+/// ones in the library's own order.
+fn best_first(scores: impl Iterator<Item = u32>) -> Vec<usize> {
+    let mut found: Vec<(u32, usize)> =
+        scores.enumerate().filter(|(_, score)| *score > 0).map(|(place, score)| (score, place)).collect();
+    found.sort_by_key(|(score, place)| (std::cmp::Reverse(*score), *place));
+    found.into_iter().map(|(_, place)| place).collect()
 }
 
 impl Library {
@@ -442,24 +551,36 @@ impl Library {
         self.albums[self.album_of[track]].cover.as_ref()
     }
 
-    fn search_text(&self) -> &[SearchText] {
+    fn search_text(&self) -> &SearchText {
         self.search_text.get_or_init(|| {
-            self.tracks
-                .iter()
-                .map(|t| {
-                    // Kana anywhere on the track means its kanji are Japanese, not Chinese.
-                    let japanese = crate::romanize::looks_japanese([t.title.as_str(), t.artist.as_str(), t.album.as_str()]);
-                    let with_reading = |text: &str| match crate::romanize::romanize(text, japanese) {
-                        Some(reading) => format!("{} {}", fold(text), fold(&reading)),
-                        None => fold(text),
-                    };
-                    SearchText {
-                        title: with_reading(&t.title),
-                        artist: format!("{} {}", with_reading(&t.artist), with_reading(&t.album_artist)),
-                        album: with_reading(&t.album),
-                    }
+            let mut text = SearchText::default();
+            let mut known: HashMap<(&str, bool), usize> = HashMap::new();
+            let SearchText { names, tracks, albums, artists } = &mut text;
+            let mut name = |text, japanese| {
+                *known.entry((text, japanese)).or_insert_with(|| {
+                    let reading = crate::romanize::romanize(text, japanese);
+                    names.push(Name([Some(text), reading.as_deref()].into_iter().flatten().map(Form::of).collect()));
+                    names.len() - 1
                 })
-                .collect()
+            };
+            // Kana anywhere on the track means its kanji are Japanese, not
+            // Chinese, and so they are in the names of its album and artist.
+            let japanese = |track: &Track| crate::romanize::looks_japanese([track.title.as_str(), &track.artist, &track.album]);
+            for track in &self.tracks[..self.shown_tracks] {
+                let kana = japanese(track);
+                tracks.push([&track.title, &track.artist, &track.album_artist, &track.album].map(|text| name(text, kana)));
+            }
+            let in_kana: Vec<bool> = self.albums[..self.shown_albums]
+                .iter()
+                .map(|album| album.tracks.iter().any(|track| japanese(&self.tracks[*track])))
+                .collect();
+            for (album, kana) in self.albums.iter().zip(&in_kana) {
+                albums.push([&album.title, &album.artist].map(|text| name(text, *kana)));
+            }
+            for artist in &self.artists {
+                artists.push(name(&artist.name, artist.albums.iter().any(|album| in_kana[*album])));
+            }
+            text
         })
     }
 
@@ -470,36 +591,62 @@ impl Library {
     /// and punctuation don't matter, a typo in a longer word is forgiven, and
     /// Chinese, Japanese and Korean names can be typed in Latin letters.
     pub fn search(&self, query: &str) -> Vec<usize> {
-        let query = fold(query);
-        let words: Vec<&str> = query.split(' ').filter(|w| !w.is_empty()).collect();
-        if words.is_empty() {
-            return Vec::new();
+        self.found(query).tracks
+    }
+
+    /// Artists, albums and tracks matching `words`, each the best first, and
+    /// nothing for no words.
+    ///
+    /// The tracks are those of `search`. An artist is found by their name, or
+    /// the one all their songs go by, and an album by that and its title; in
+    /// both, whole names come first, then those that begin with what was typed.
+    pub fn found(&self, words: &str) -> Found {
+        let query = fold(words);
+        if query.is_empty() {
+            return Found::default();
         }
-        let mut found: Vec<(u32, usize)> = self
-            .search_text()
-            .iter()
-            .take(self.shown_tracks)
-            .enumerate()
-            .filter_map(|(index, text)| {
-                let mut total = 0;
-                for word in &words {
-                    // A match in the title counts most, then the artist, then the album.
-                    let score = [(&text.title, 3), (&text.artist, 2), (&text.album, 1)]
-                        .into_iter()
-                        .filter_map(|(field, weight)| Some(word_score(word, field)? * 10 + weight))
-                        .max()?;
-                    total += score;
-                }
-                // The whole query appearing as typed is the strongest sign.
-                if text.title.contains(&query) {
-                    total += 20;
-                }
-                Some((total, index))
-            })
-            .collect();
-        // Best first; equal scores keep the library's own order.
-        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        found.into_iter().map(|(_, index)| index).collect()
+        let text = self.search_text();
+        let scores = query.split(' ').map(|word| {
+            let typed = Typed::new(word);
+            text.names.iter().map(|name| typed.score(name)).collect()
+        });
+        let search = Search { names: &text.names, scores: scores.collect(), together: query.replace(' ', ""), query };
+        let track = |names: &[usize; 4]| {
+            let [title, artist, album_artist, album] = *names;
+            let mut total = 0;
+            for scores in &search.scores {
+                // A match in the title counts most, then the artist, then the album.
+                let fields = [(scores[title], 3), (scores[artist].max(scores[album_artist]), 2), (scores[album], 1)];
+                let found = fields.into_iter().filter(|(score, _)| *score > 0);
+                let Some(best) = found.map(|(score, weight)| u32::from(score) * 10 + weight).max() else { return 0 };
+                total += best;
+            }
+            // The whole query appearing as typed is the strongest sign.
+            let as_typed = text.names[title].0.iter().any(|form| form.words.contains(&search.query));
+            if as_typed { total + 20 } else { total }
+        };
+        // What all songs of an album are found by, their artist among it.
+        let by_songs = |album: usize, names: &[usize]| {
+            let song = |song: &usize| search.fit(names.iter().chain(&text.tracks[*song][1..2]));
+            self.albums[album].tracks.iter().map(song).min().unwrap_or(0)
+        };
+        let album = |(place, names): (usize, &[usize; 2])| {
+            let [title, artist] = names.map(|name| u32::from(search.whole(name)));
+            match u32::from(by_songs(place, names)) {
+                0 => 0,
+                // By its title before another by its artist.
+                fit => (2 * title + 1).max(2 * artist).max(2 * fit),
+            }
+        };
+        let artist = |(place, name): (usize, &usize)| {
+            let fit = self.artists[place].albums.iter().map(|album| by_songs(*album, &[*name])).min().unwrap_or(0);
+            if fit == 0 { 0 } else { u32::from(fit.max(search.whole(*name))) }
+        };
+        Found {
+            artists: best_first(text.artists.iter().enumerate().map(artist)),
+            albums: best_first(text.albums.iter().enumerate().map(album)),
+            tracks: best_first(text.tracks.iter().map(track)),
+        }
     }
 }
 
@@ -1160,6 +1307,94 @@ mod tests {
         assert!(titles("dafx").is_empty());
         assert!(titles("resonant kosto").is_empty(), "every word has to match the same track");
         assert_eq!(titles("99 9"), ["99.9"]);
+    }
+
+    /// The names of the artists and the titles of the albums found.
+    fn names(lib: &Library, words: &str) -> (Vec<String>, Vec<String>) {
+        let found = lib.found(words);
+        let artists = found.artists.iter().map(|&artist| lib.artists[artist].name.clone()).collect();
+        (artists, found.albums.iter().map(|&album| lib.albums[album].title.clone()).collect())
+    }
+
+    #[test]
+    fn albums_and_artists_are_found_by_their_own_names() {
+        let lib = Library::build(vec![
+            track("Aru", "Harbour", 1, "Night", 0),
+            track("Aru", "Harbour", 2, "Day", 0),
+            track("Bee", "Other", 1, "Harbour lights", 0),
+            track("Beyoncé", "Lemonade", 1, "Sorry", 0),
+        ]);
+        let empty: [&str; 0] = [];
+        assert_eq!(names(&lib, "harbour"), (vec![], vec!["Harbour".into()]), "a song's title finds the song alone");
+        assert_eq!(lib.found("harbour").tracks, lib.search("harbour"));
+        assert_eq!(lib.found("harbour").tracks.len(), 3);
+        for words in ["beyonce", "BEYONCÉ", "Ｂｅｙｏｎｃé", "beyonse"] {
+            assert_eq!(names(&lib, words), (vec!["Beyoncé".into()], vec!["Lemonade".into()]), "{words}");
+        }
+        // Words of both, in any order: the album has them all, its artist has not.
+        assert_eq!(names(&lib, "lemonade beyonce"), (vec![], vec!["Lemonade".into()]));
+        assert_eq!(names(&lib, "sorry beyonce"), (vec![], vec![]));
+        assert_eq!(lib.found("sorry beyonce").tracks.len(), 1);
+        assert_eq!(names(&lib, "lemonade aru").1, empty);
+        for nothing in ["", "  ", "'", "?!"] {
+            assert_eq!(lib.found(nothing), Found::default());
+        }
+    }
+
+    #[test]
+    fn whole_names_are_found_before_parts_of_them() {
+        let of = |artist: &str, album: &str| track(artist, album, 1, "x", 0);
+        let lib = Library::build(vec![
+            of("Tornado", "Zebra"),
+            of("Big Ado", "Yak"),
+            of("Adore", "Wolf"),
+            of("Ado", "Kyougen"),
+            of("Mira", "Ado"),
+            of("Mira", "Much Ado"),
+            of("Mira", "Adorned"),
+        ]);
+        let (artists, albums) = names(&lib, "ado");
+        assert_eq!(artists, ["Ado", "Adore", "Big Ado", "Tornado"]);
+        // A title before an artist who fits as well.
+        assert_eq!(albums, ["Ado", "Kyougen", "Adorned", "Wolf", "Yak", "Much Ado", "Zebra"]);
+        // Words run together are the whole name too.
+        assert_eq!(names(&lib, "bigado").0, ["Big Ado"]);
+    }
+
+    #[test]
+    fn an_artist_is_found_by_the_name_their_songs_have() {
+        let by = |artist: &str, title: &str| Track { album_artist: "Yorushika".into(), ..track(artist, "Elma", 1, title, 0) };
+        let lib = Library::build(vec![by("ヨルシカ", "a"), by("ヨルシカ", "b")]);
+        for words in ["ヨルシカ", "yorushika", "ヨル"] {
+            assert_eq!(names(&lib, words), (vec!["Yorushika".into()], vec!["Elma".into()]), "{words}");
+        }
+        // One they made a single song with is not them.
+        let lib = Library::build(vec![by("Yorushika", "a"), by("Aimer", "b")]);
+        assert_eq!(names(&lib, "aimer"), (vec![], vec![]));
+        assert_eq!(lib.search("aimer").len(), 1);
+    }
+
+    #[test]
+    fn what_is_hidden_is_not_found() {
+        let lib = Library::build_with(vec![track("Aru", "Harbour", 1, "Night", 0)], vec![track("Bee", "Harbour", 1, "Dusk", 0)]);
+        assert_eq!((lib.tracks.len(), lib.albums.len()), (2, 2));
+        assert_eq!(lib.found("harbour"), Found { artists: vec![], albums: vec![0], tracks: vec![0] });
+        assert_eq!(lib.found("bee"), Found::default());
+    }
+
+    #[test]
+    fn kana_keep_their_voicing_marks() {
+        assert_ne!(fold("が"), fold("か"));
+        assert_ne!(fold("パ"), fold("ハ"));
+        // However they are written: in one piece, in two, or half as wide.
+        assert_eq!(fold("か\u{3099}"), fold("が"));
+        assert_eq!(fold("ｶﾞﾊﾟ"), fold("ガパ"));
+        assert_eq!(fold("Ａｄｏ　Ｊää"), "ado jaa");
+        let lib = Library::build(vec![track("A", "あ", 1, "かき", 0), track("B", "い", 1, "がき", 0), track("C", "う", 1, "한글", 0)]);
+        let titles = |words: &str| lib.search(words).iter().map(|&i| lib.tracks[i].title.as_str()).collect::<Vec<_>>();
+        assert_eq!((titles("か"), titles("が")), (vec!["かき"], vec!["がき"]));
+        // A syllable of Korean is found before it is finished.
+        assert_eq!((titles("하"), titles("한글")), (vec!["한글"], vec!["한글"]));
     }
 
     #[test]

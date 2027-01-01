@@ -5,7 +5,8 @@ player for local folders, Navidrome and other Subsonic servers, and Jellyfin.
 This is everything the player does that needs no window, as a Rust library:
 
 - **Sources and the library.** Reading folders and servers, one library across
-  them, search, covers, playlists a server keeps.
+  them, a search for songs, albums and artists, covers, playlists a server
+  keeps.
 - **The sound.** Decoding, an equaliser, bass and treble, stereo width,
   crossfeed for headphones, volume levelling from ReplayGain, crossfade,
   gapless playback, soft skips and jumps, a resampler, a limiter, and the mix
