@@ -97,6 +97,45 @@ impl Client {
         super::read_whole(response.body_mut(), limit).map_err(|e| anyhow!("Download from {} failed: {e}", self.base))
     }
 
+    /// The same client for words that are of no use late, as in a group.
+    pub(super) fn hurried(mut self) -> Self {
+        self.agent = super::agent_waiting(Duration::from_secs(5), Duration::from_secs(10));
+        self
+    }
+
+    pub(super) fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// What the `Authorization` header says, sign-in and all.
+    pub(super) fn auth(&self) -> &str {
+        &self.auth
+    }
+
+    /// Ask for something small. The error is left as it came.
+    pub(super) fn read(&self, path_and_query: &str) -> Result<Vec<u8>, ureq::Error> {
+        let mut response =
+            self.agent.get(&format!("{}{path_and_query}", self.base)).header("Authorization", &self.auth).call()?;
+        Ok(super::read_whole(response.body_mut(), 4 * 1024 * 1024)?)
+    }
+
+    /// Tell the server something, with a body of JSON or without any.
+    pub(super) fn ask(&self, path: &str, body: Option<&serde_json::Value>) -> Result<(), ureq::Error> {
+        let call = self.agent.post(&format!("{}{path}", self.base)).header("Authorization", &self.auth);
+        match body {
+            Some(body) => call.header("Content-Type", "application/json").send(body.to_string())?,
+            None => call.send_empty()?,
+        };
+        Ok(())
+    }
+
+    /// The songs with these ids, as far as this user may have them.
+    pub(super) fn tracks(&self, source_id: &str, ids: &[String]) -> Result<Vec<Track>> {
+        let ids: Vec<String> = ids.iter().map(|id| encode(id)).collect();
+        let path = format!("/Items?userId={}&Ids={}&Fields=DateCreated,MediaSources", encode(&self.user_id), ids.join(","));
+        Ok(parse_items(&self.get(&path, 16 * 1024 * 1024)?)?.into_iter().map(|item| item.into_track(source_id)).collect())
+    }
+
     pub fn all_tracks(&self, source_id: &str) -> Result<Vec<Track>> {
         let mut tracks = Vec::new();
         loop {
@@ -259,6 +298,20 @@ impl Client {
     }
 }
 
+#[cfg(test)]
+impl Client {
+    /// Signed in to a server that a test has made up.
+    pub(super) fn stand_in(base: &str) -> Self {
+        Self {
+            base: base.to_string(),
+            user_id: "u1".to_string(),
+            device_id: "src-1".to_string(),
+            auth: auth_header("src-1", Some("tok")),
+            agent: agent(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct LyricsPage {
@@ -401,13 +454,7 @@ mod tests {
     use crate::sources::arriving::tests::{FileServer, all_of};
 
     fn client_of(base: &str) -> Client {
-        Client {
-            base: base.to_string(),
-            user_id: "u1".to_string(),
-            device_id: "src-1".to_string(),
-            auth: auth_header("src-1", Some("tok")),
-            agent: agent(),
-        }
+        Client::stand_in(base)
     }
 
     #[test]

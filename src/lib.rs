@@ -54,5 +54,6 @@ pub mod scrobble;
 pub mod secrets;
 pub mod sources;
 pub mod stretch;
+pub mod together;
 pub mod visualizer;
 pub mod words;

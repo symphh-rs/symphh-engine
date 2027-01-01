@@ -4,6 +4,7 @@
 
 pub(crate) mod arriving;
 pub mod biography;
+pub mod groups;
 pub mod jellyfin;
 pub mod collage;
 pub mod coverart;
@@ -765,9 +766,14 @@ const STALLED: Duration = if cfg!(test) { Duration::from_millis(400) } else { Du
 /// What asks a music server. A download may take as long as it needs, as long
 /// as something of it keeps coming.
 fn agent() -> ureq::Agent {
+    agent_waiting(Duration::from_secs(15), Duration::from_secs(60))
+}
+
+/// The same with so long for a connection to come about, and for an answer.
+fn agent_waiting(connects: Duration, answers: Duration) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_connect(Some(connects))
+        .timeout_recv_response(Some(answers))
         .timeout_per_read(Some(SILENT_AT_MOST));
     // A proxy set on this machine must not come between a test and its server.
     #[cfg(test)]

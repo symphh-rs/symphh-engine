@@ -31,6 +31,9 @@ pinyin = "0.11.0"
 rodio = "=0.23.0"
 # Converts songs to the rate of the output (see src/resample.rs).
 rubato = { version = "5.2", default-features = false }
+# The line a Jellyfin server tells its groups over (see src/sources/groups.rs).
+# TLS on it is rustls by aws-lc with Mozilla's roots, as ureq has it.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -38,8 +41,10 @@ sha2 = "0.11.3"
 # version and no other: it changes much from one to the next, and what
 # src/stretch.rs says of its sound and its timing was measured with this one.
 timestretch = { version = "=0.17.0", default-features = false }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 unicode-normalization = "0.1"
 ureq = "3.6.0"
+webpki-roots = "1"
 # Unpacks a downloaded dictionary. Deflate only, in Rust, which is all those use.
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
