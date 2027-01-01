@@ -5,7 +5,8 @@
 use crate::channels::{Plan, paired, plan};
 use crate::config::{Levelled, Levelling, Playback};
 use crate::library::Track;
-use crate::player::{EQ_PRESETS, Snapshot};
+use crate::equaliser::Band;
+use crate::player::{EQ_PRESETS, Snapshot, band_runs};
 use crate::resample::Quality;
 use crate::sources::{Arrived, Codec};
 use crate::stretch::TURNED_DOWN;
@@ -106,6 +107,9 @@ pub fn report(facts: &Facts) -> Report {
     let gain = if playback.levelling == Levelling::Off { 0. } else { levelled.db };
     // On with no band running a filter, it changes nothing.
     let equalising = !effects.running(song_rate).is_empty();
+    // The treble is above what a song at a low rate holds.
+    let tone_runs = |band: &Band| band_runs(band.hz, band.gain, song_rate);
+    let tone = effects.tone().iter().any(tone_runs);
     let preamp = effects.preamp != 0.;
     // Balance, Mono and the stereo width act on the left and right a song ends
     // up as, and a mono song is one sound already. A song of unknown channels
@@ -131,6 +135,7 @@ pub fn report(facts: &Facts) -> Report {
     let changed = [
         (gain != 0., "levelling"),
         (equalising, "equaliser"),
+        (tone, "bass and treble"),
         (preamp, "pre-amp"),
         (width, "stereo width"),
         (balance, "balance"),
@@ -235,8 +240,13 @@ pub fn report(facts: &Facts) -> Report {
         lines: [
             Some(Line { name: "Levelling", value: levelling, dim: gain == 0. }),
             Some(Line { name: "Equaliser", value: equaliser, dim: !equalising }),
+            // This and the width are only there when they are set.
+            (effects.bass != 0. || effects.treble != 0.).then(|| Line {
+                name: "Bass and treble",
+                value: [effects.bass, effects.treble].map(decibels).join(DOT),
+                dim: !tone,
+            }),
             Some(Line { name: "Pre-amp", value: decibels(effects.preamp), dim: !preamp }),
-            // Only there when it is set.
             (effects.width != 1.).then(|| Line { name: "Stereo width", value: percent(effects.width), dim: !width }),
             Some(Line {
                 name: "Balance, mono, speed",
@@ -383,7 +393,6 @@ fn thousands(number: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::equaliser::Band;
     use crate::library::Locator;
     use crate::player::Output;
 
@@ -813,6 +822,25 @@ mod tests {
             assert!(report.changed.contains(&"balance") && report.changed.contains(&"mono"), "{song:?}");
             assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30% · Mono"));
         }
+    }
+
+    #[test]
+    fn bass_and_treble_are_told_of_when_they_are_set() {
+        let mut case = untouched();
+        assert!(case.report().stages[1].lines.iter().all(|line| line.name != "Bass and treble"));
+        // The equaliser is off, and not said to do anything.
+        case.playback.effects.bass = 3.5;
+        let report = case.report();
+        assert_eq!(report.changed, ["bass and treble"]);
+        assert_eq!(says(&report.stages[1], "Bass and treble"), lit("+3.5 dB · 0.0 dB"));
+        assert_eq!(says(&report.stages[1], "Equaliser"), dim("Off"));
+        // A song at a low rate has nothing where the treble is.
+        (case.playback.effects.bass, case.playback.effects.treble) = (0., -2.);
+        assert_eq!(says(&case.report().stages[1], "Bass and treble"), lit("0.0 dB · −2.0 dB"));
+        case.snapshot.song = Some((16_000, 2));
+        let report = case.report();
+        assert_eq!(report.changed, ["resampler"]);
+        assert_eq!(says(&report.stages[1], "Bass and treble"), dim("0.0 dB · −2.0 dB"));
     }
 
     #[test]

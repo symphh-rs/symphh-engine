@@ -1,12 +1,12 @@
 //! Audio output and processing.
 //!
 //! Sound goes decoder (on a thread of its own while the song is still
-//! arriving, see `ahead`) → `Dsp` (levelling, equaliser) → `Resample` (to the
-//! output's rate) → `Fit` (to the output's channels; stereo width, mono,
-//! balance) →
-//! `Stretch` (another speed at the same pitch) → `Limit` (nothing over full
-//! volume) → `Faded` (the deck's fade, and its dip) → `Tap` (copy for the
-//! visualiser) → `Faded` (the volume) → one of the decks → the output device.
+//! arriving, see `ahead`) → `Dsp` (levelling, equaliser, bass and treble) →
+//! `Resample` (to the output's rate) → `Fit` (to the output's channels; stereo
+//! width, mono, balance) → `Stretch` (another speed at the same pitch) →
+//! `Limit` (nothing over full volume) → `Faded` (the deck's fade, and its dip)
+//! → `Tap` (copy for the visualiser) → `Faded` (the volume) → one of the decks
+//! → the output device.
 //! rodio is so handed sound it has nothing to convert, but for a speed that
 //! moves the pitch: that one is rodio's own.
 //! Several decks let one track fade out while the next fades in. The device
@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ahead::{Ahead, Wait};
 use crate::channels::{Fit, Surround, carrying};
-use crate::equaliser::{Band, Biquad, MOST};
+use crate::equaliser::{Band, Biquad, MOST, MOST_FILTERS};
 use crate::limiter::{Held, Limit};
 use crate::resample::{Layout, Resample, Resampling};
 use crate::sources::{Arriving, Codec, sniff};
@@ -40,7 +40,8 @@ use crate::stretch::{FASTEST, SLOWEST, Stretch, Tempo, can_keep};
 
 /// Centre frequencies of the equaliser's ten bands, an octave apart.
 pub const EQ_BANDS: [f32; 10] = [31., 62., 125., 250., 500., 1000., 2000., 4000., 8000., 16000.];
-/// How far a band (or the pre-amp) can be raised or cut, in decibels.
+/// How far a band, the pre-amp, the bass or the treble can be raised or cut,
+/// in decibels.
 pub const EQ_RANGE: f32 = 12.;
 /// The most the stereo width can be set to. The least is 0.0.
 pub const WIDEST: f32 = 2.;
@@ -72,6 +73,10 @@ pub struct Effects {
     pub bands: Vec<Band>,
     /// Overall gain in decibels, applied whether or not the equaliser is on.
     pub preamp: f32,
+    /// How far the bass and the treble are raised or cut, in decibels up to
+    /// `EQ_RANGE`, whether or not the equaliser is on (see `tone`).
+    pub bass: f32,
+    pub treble: f32,
     /// -1.0 (all left) to 1.0 (all right).
     pub balance: f32,
     /// Play left and right as their average.
@@ -93,6 +98,8 @@ impl Default for Effects {
             parametric: false,
             bands: Vec::new(),
             preamp: 0.,
+            bass: 0.,
+            treble: 0.,
             balance: 0.,
             mono: false,
             width: 1.,
@@ -106,7 +113,12 @@ impl Effects {
     /// Settings with what is out of range brought into it.
     pub fn tidied(mut self) -> Self {
         self.resampling = self.resampling.tidied();
-        self.width = if self.width.is_nan() { 1. } else { self.width.clamp(0., WIDEST) };
+        let tidy = |value: f32, (least, most): (f32, f32), new: f32| {
+            if value.is_nan() { new } else { value.clamp(least, most) }
+        };
+        self.width = tidy(self.width, (0., WIDEST), 1.);
+        self.bass = tidy(self.bass, (-EQ_RANGE, EQ_RANGE), 0.);
+        self.treble = tidy(self.treble, (-EQ_RANGE, EQ_RANGE), 0.);
         self.bands.iter_mut().for_each(|band| *band = band.tidied());
         self
     }
@@ -285,7 +297,8 @@ impl Glide {
 struct Filters {
     /// Which of the two equalisers the bands are of.
     parametric: bool,
-    /// Each with its place in the equaliser.
+    /// Each with its place in the equaliser. The bass and the treble have
+    /// places of their own behind the last there.
     bands: Vec<(usize, Band)>,
     /// A filter for each band, for the first channel, then the next.
     filters: Vec<Biquad>,
@@ -294,8 +307,8 @@ struct Filters {
 impl Filters {
     /// None yet, with room for all there can be: the audio thread may not ask for more.
     fn with_room(channels: u16) -> Self {
-        let filters = Vec::with_capacity(MOST * channels as usize);
-        Self { parametric: false, bands: Vec::with_capacity(MOST), filters }
+        let filters = Vec::with_capacity(MOST_FILTERS * channels as usize);
+        Self { parametric: false, bands: Vec::with_capacity(MOST_FILTERS), filters }
     }
 
     /// Become those for these effects and this layout. A band that ran
@@ -303,14 +316,14 @@ impl Filters {
     fn set(&mut self, effects: &Effects, (channels, rate): (u16, u32), before: &Self) {
         self.parametric = effects.parametric;
         self.bands.clear();
-        self.bands.extend(effects.each_running(Some(rate)));
+        self.bands.extend(effects.each_filter(rate));
         self.filters.clear();
         for channel in 0..channels as usize {
             let was = before.filters.get(channel * before.bands.len()..).unwrap_or_default();
             for (place, band) in &self.bands {
                 let new = Biquad::new(*band, rate as f32);
                 let old = before.bands.iter().zip(was).find(|((at, _), _)| at == place);
-                let old = old.filter(|_| before.parametric == self.parametric);
+                let old = old.filter(|_| before.parametric == self.parametric || *place >= MOST);
                 self.filters.push(old.map_or(new, |(_, old)| new.after(old)));
             }
         }
@@ -330,8 +343,8 @@ impl Filters {
     }
 }
 
-/// Applies levelling and the equaliser to a source. Balance and Mono come
-/// later, in `Fit`, once the song is a left and a right.
+/// Applies levelling, the equaliser, the bass and the treble to a source.
+/// Balance and Mono come later, in `Fit`, once the song is a left and a right.
 struct Dsp<S> {
     source: S,
     shared: Arc<Shared>,
@@ -388,7 +401,7 @@ impl<S: rodio::Source> Dsp<S> {
         // One change is carried through before the next is looked at.
         let changed = self.crossing == 0 && self.shared.newer(&mut self.seen, |new| self.effects.copy(new)).is_some();
         self.begun = self.seen != u64::MAX;
-        let runs = |filters: &Filters| self.effects.each_running(Some(rate)).eq(filters.bands.iter().copied());
+        let runs = |filters: &Filters| self.effects.each_filter(rate).eq(filters.bands.iter().copied());
         if !same_layout || (changed && !runs(&self.filters)) {
             self.layout = (channels, rate);
             std::mem::swap(&mut self.filters, &mut self.before);
@@ -1907,6 +1920,45 @@ mod tests {
         assert!((0.99..1.01).contains(&high), "5 kHz gain {high}");
     }
 
+    /// How much louder a tone comes out, in decibels.
+    fn raised(rate: u32, hz: f32, effects: &Effects) -> f32 {
+        let shared: Arc<Shared> = Arc::default();
+        shared.set(effects);
+        let out: Vec<f32> = Dsp::new(tone_at(rate, hz, 1), shared, gain(0.)).collect();
+        20. * (tone_level(&out, rate, hz) / 0.2).log10()
+    }
+
+    #[test]
+    fn bass_and_treble_raise_and_cut_their_end() {
+        let near = |got: f32, wanted: f32, by: f32| assert!((got - wanted).abs() < by, "{got} dB, not {wanted}");
+        for rate in [44_100, 192_000] {
+            // With the equaliser off, as it is here.
+            near(raised(rate, 30., &tone_set(6., 0.)), 6., 0.3);
+            near(raised(rate, 5_000., &tone_set(6., 0.)), 0., 0.2);
+            near(raised(rate, 18_000., &tone_set(0., -6.)), -6., 0.7);
+            near(raised(rate, 1_000., &tone_set(0., -6.)), 0., 0.2);
+            // And on top of it where it is on.
+            let flat_there = Effects { eq_on: true, eq: [6.; 10], ..tone_set(6., 0.) };
+            let equaliser = raised(rate, 30., &Effects { bass: 0., ..flat_there.clone() });
+            near(raised(rate, 30., &flat_there), equaliser + 6., 0.3);
+        }
+        // Out of range it is brought into it, and what is no number is nothing.
+        near(raised(44_100, 30., &tone_set(99., f32::NAN)), 12., 0.5);
+        near(raised(44_100, 18_000., &tone_set(99., f32::NAN)), 0., 0.1);
+    }
+
+    /// A song at a low rate holds nothing as high as the treble.
+    #[test]
+    fn the_treble_is_left_out_where_a_song_has_none() {
+        for rate in [8_000, 16_000, 22_050] {
+            let shared: Arc<Shared> = Arc::default();
+            shared.set(&tone_set(0., 12.));
+            let out = Dsp::new(tone_at(rate, 440., 2), shared, gain(0.));
+            assert!(out.map(f32::to_bits).eq(tone_at(rate, 440., 2).map(f32::to_bits)), "{rate}");
+            assert!((raised(rate, 50., &tone_set(12., 12.)) - 11.).abs() < 1., "the bass is there at {rate}");
+        }
+    }
+
     #[test]
     fn levelling_and_the_pre_amp_add_up() {
         // -6 dB of levelling plus -6 dB of pre-amp is a quarter of the amplitude.
@@ -2148,6 +2200,10 @@ mod tests {
         Effects { eq_on, eq, ..Effects::default() }
     }
 
+    fn tone_set(bass: f32, treble: f32) -> Effects {
+        Effects { bass, treble, ..Effects::default() }
+    }
+
     fn a_shelf() -> Effects {
         let shelf = Band { shape: Shape::LowShelf, hz: 200., gain: 12., q: 0.7 };
         Effects { eq_on: true, parametric: true, bands: vec![shelf], ..Effects::default() }
@@ -2165,6 +2221,8 @@ mod tests {
             ("a flat curve", ten_bands(true, 9.), ten_bands(true, 0.)),
             ("bands of one's own", ten_bands(true, -12.), a_shelf()),
             ("and the ten again", a_shelf(), ten_bands(true, -12.)),
+            ("the bass", tone_set(0., 0.), tone_set(12., -12.)),
+            ("the bass back", tone_set(-12., 12.), tone_set(0., 0.)),
         ];
         for (rate, channels) in LAYOUTS {
             for (what, before, after) in &changes {
@@ -2176,7 +2234,8 @@ mod tests {
                 shared.set(after);
                 out.extend(dsp);
                 assert_eq!(out.len(), rate as usize * channels as usize);
-                assert_no_click(&out, rate, channels, what);
+                // The tone's own sudden start is not the change's doing.
+                assert_no_click(&out[(rate / 10) as usize * channels as usize..], rate, channels, what);
                 // It comes to what a song has that began with it.
                 shared.set(after);
                 let whole: Vec<f32> = Dsp::new(tone_at(rate, 50., channels), shared, gain(0.)).collect();
@@ -2242,7 +2301,7 @@ mod tests {
             chain.by_ref().take(RATE as usize / 2).for_each(drop);
             for effects in [
                 ten_bands(true, 9.),
-                Effects { bands: full.clone(), balance: 0.5, ..a_shelf() },
+                Effects { bands: full.clone(), balance: 0.5, bass: 3., treble: 3., ..a_shelf() },
                 Effects { width: 2., mono: false, ..a_shelf() },
                 Effects { mono: true, ..a_shelf() },
                 Effects::default(),

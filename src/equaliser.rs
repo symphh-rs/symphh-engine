@@ -17,6 +17,8 @@ pub const GAIN: (f32, f32) = (-20., 20.);
 pub const Q: (f32, f32) = (0.1, 10.);
 /// The most bands that are run.
 pub const MOST: usize = 40;
+/// The same with the bass and the treble.
+pub(crate) const MOST_FILTERS: usize = MOST + 2;
 
 /// What a band raises or cuts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -90,6 +92,29 @@ impl Effects {
     pub(crate) fn each_running(&self, rate: Option<u32>) -> impl Iterator<Item = (usize, Band)> {
         let bands = self.each_band().enumerate().take(if self.eq_on { MOST } else { 0 });
         bands.filter(move |(_, band)| band_runs(band.hz, band.gain, rate))
+    }
+
+    /// The bass and the treble, as bands beside those of the equaliser. They
+    /// work whether it is on or not.
+    pub fn tone(&self) -> [Band; 2] {
+        let shelf = |shape: Shape, hz: f32, gain: f32| Band { shape, hz, gain, q: 0.7 };
+        [shelf(Shape::LowShelf, 100., self.bass), shelf(Shape::HighShelf, 10_000., self.treble)]
+    }
+
+    /// All that is run on a song of this rate: the equaliser's bands, and the
+    /// tone with places of its own.
+    pub(crate) fn each_filter(&self, rate: u32) -> impl Iterator<Item = (usize, Band)> {
+        let tone = (MOST..).zip(self.tone()).filter(move |(_, band)| band_runs(band.hz, band.gain, Some(rate)));
+        self.each_running(Some(rate)).chain(tone)
+    }
+
+    /// The most that the equaliser, where it is on, and the tone together raise
+    /// anything, in decibels: what the pre-amp has to take away for nothing to
+    /// get louder than it was.
+    pub fn raises(&self) -> f32 {
+        let mut bands = if self.eq_on { self.bands() } else { Vec::new() };
+        bands.extend(self.tone());
+        loudest(&bands)
     }
 }
 
@@ -319,6 +344,26 @@ mod tests {
         assert_eq!(effects.running(None), [(0, Band::peak(100., 3., 1.))], "one at 0 dB does nothing");
         effects.eq_on = false;
         assert_eq!(effects.running(None), []);
+    }
+
+    #[test]
+    fn the_tone_is_beside_the_equaliser_and_never_in_its_curve() {
+        let plain = Effects { eq: [1.; 10], ..Effects::default() };
+        let mut effects = Effects { bass: 6., treble: -4., ..plain.clone() };
+        assert_eq!(effects.tone().map(|band| band.gain), [6., -4.]);
+        near(at(&effects.tone(), 20.), 6., 0.15);
+        near(at(&effects.tone(), 1000.), 0., 0.1);
+        near(at(&effects.tone(), 20_000.), -4., 0.3);
+        // What is drawn and saved of the equaliser is as it was.
+        assert_eq!(effects.bands(), plain.bands());
+        assert_eq!(effects.running(None), []);
+        // The room it takes: its own with the equaliser off, and both with it on.
+        near(effects.raises(), 6., 0.15);
+        effects.eq_on = true;
+        assert!(effects.raises() > 6.9, "{}", effects.raises());
+        effects.bass = 0.;
+        near(effects.raises(), loudest(&effects.bands()), 0.15);
+        assert_eq!(Effects::default().raises(), 0.);
     }
 
     #[test]

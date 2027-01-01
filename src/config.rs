@@ -1590,7 +1590,7 @@ mod tests {
         assert_eq!((playback.levelling_preamp, playback.unlevelled_gain), (0., 0.));
         assert_eq!(playback.effects.resampling, crate::resample::Resampling::default());
         assert_eq!(playback.effects.surround, crate::channels::Surround::default());
-        assert_eq!(playback.effects.width, 1.);
+        assert_eq!((playback.effects.width, playback.effects.bass, playback.effects.treble), (1., 0., 0.));
         assert!(playback.keep_pitch);
     }
 
@@ -1610,7 +1610,7 @@ mod tests {
         mine.effects.eq_on = true;
         mine.effects.eq[3] = 6.;
         mine.effects.surround.lfe = true;
-        mine.effects.width = 1.5;
+        (mine.effects.width, mine.effects.bass, mine.effects.treble) = (1.5, 3., -2.);
         // A click on Reset: everything as it came, and what was is kept.
         let (now, kept) = mine.reset(None);
         assert_eq!(now, Playback::default());
@@ -1624,12 +1624,12 @@ mod tests {
     #[test]
     fn settings_out_of_range_are_tidied_on_load() {
         let json = r#"{"playback":{"levelling_preamp":99,"unlevelled_gain":-40,
-            "effects":{"resampling":{"cutoff":5.0},"width":7}}}"#;
+            "effects":{"resampling":{"cutoff":5.0},"width":7,"bass":40,"treble":-40}}}"#;
         let playback = serde_json::from_str::<Settings>(json).unwrap().playback.tidied();
         assert_eq!(playback.levelling_preamp, 15.);
         assert_eq!(playback.unlevelled_gain, -15.);
         assert_eq!(playback.effects.resampling.cutoff, Some(0.99));
-        assert_eq!(playback.effects.width, 2.);
+        assert_eq!((playback.effects.width, playback.effects.bass, playback.effects.treble), (2., 12., -12.));
         assert!(!playback.effects.eq_on);
         assert!(playback.gapless);
     }
