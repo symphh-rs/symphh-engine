@@ -1187,14 +1187,17 @@ impl Together {
             return Step::Keep;
         }
         let apart = Duration::from_secs_f32((self.looks.iter().sum::<f32>() / LOOKS as f32).abs());
+        // By the first of these after it was started anew.
+        let corrected = std::mem::take(&mut self.corrected);
         if apart <= self.close {
             return Step::Keep;
         }
-        if std::mem::replace(&mut self.corrected, true) && apart < ASTRAY {
+        if corrected && apart < ASTRAY {
             // That did not help, so it is the output here that says it so.
             self.close = apart.mul_f32(1.25);
             return Step::Keep;
         }
+        self.corrected = true;
         anew(self)
     }
 
@@ -2182,6 +2185,40 @@ mod tests {
         trial.go(31.);
         trial.plays = Some((from, since));
         assert_eq!(trial.run(31.1, 40.), []);
+    }
+
+    #[test]
+    fn every_drift_is_closed_but_not_what_an_output_only_says() {
+        let mut trial = Trial::inside();
+        trial.run(0.8, 3.);
+        // The sound drops out now and then, and is behind by that.
+        for at in [3., 20., 40.] {
+            let (from, since) = trial.plays.unwrap();
+            trial.plays = Some((from, since + s(0.15)));
+            assert!(matches!(trial.run(at, at + 10.)[..], [Step::Start { .. }]), "at {at}");
+        }
+        // An output that says it is behind wherever it is started: once is
+        // tried, and then it is believed to be there, in the next songs too.
+        let mut trial = Trial::inside();
+        let mut behind = |from: f64, to: f64| {
+            let mut starts = 0;
+            for tenth in (from * 10.) as usize..(to * 10.) as usize {
+                let now = tenth as f64 / 10.;
+                if let Some((from, since)) = trial.plays {
+                    let at = from + trial.now(now).saturating_duration_since(since);
+                    let here = Here { at: at.saturating_sub(s(0.12)), ..trial.here.clone() };
+                    if let Step::Start { from, at } = trial.it.step(&here, trial.now(now)) {
+                        starts += 1;
+                        trial.plays = Some((from, at));
+                    }
+                } else {
+                    trial.go(now);
+                }
+            }
+            starts
+        };
+        assert_eq!(behind(1., 30.), 1);
+        assert_eq!(behind(30., 60.), 0);
     }
 
     #[test]
