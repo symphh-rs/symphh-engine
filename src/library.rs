@@ -522,7 +522,8 @@ pub struct LyricLine {
 pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
     let mut offset = 0;
-    for raw in text.lines() {
+    // Editors on Windows begin a file with a mark that is no part of its first line.
+    for raw in text.trim_start_matches('\u{feff}').lines() {
         let mut rest = raw.trim();
         let mut stamps = Vec::new();
         let mut metadata = false;
@@ -1210,6 +1211,13 @@ mod tests {
         }
         // Lines without times have nothing to move.
         assert_eq!(parsed("[offset:500]\none"), [(None, "one".into())]);
+    }
+
+    #[test]
+    fn a_mark_at_the_start_of_the_file_does_not_cost_the_first_line() {
+        assert_eq!(parsed("\u{feff}[offset:500]\n[00:02.00]one"), [(Some(1.5), "one".into())]);
+        assert_eq!(parsed("\u{feff}[00:02.00]one\n[00:04.00]two").len(), 2);
+        assert_eq!(parsed("\u{feff}one"), [(None, "one".into())]);
     }
 
     #[test]
