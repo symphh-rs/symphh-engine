@@ -1506,8 +1506,8 @@ pub fn tiny_picture() -> Vec<u8> {
     bytes
 }
 
-/// A stand-in server on this machine, for tests. It gives every request the
-/// same answer and keeps what it was sent: each request whole, head and body.
+/// A stand-in server on this machine, for tests. It keeps what it was sent:
+/// each request whole, head and body.
 #[cfg(test)]
 pub(crate) struct StandIn {
     pub base: String,
@@ -1516,8 +1516,14 @@ pub(crate) struct StandIn {
 
 #[cfg(test)]
 impl StandIn {
-    /// `answer` is the whole reply, from its status line on.
+    /// One that gives every request the same answer, which is the whole
+    /// reply, from its status line on.
     pub fn start(answer: String) -> Self {
+        Self::answering(move |_| answer.clone())
+    }
+
+    /// One whose answer goes by the request.
+    pub fn answering(answer: impl Fn(&str) -> String + Send + 'static) -> Self {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1545,7 +1551,9 @@ impl StandIn {
                         Ok(read) => request.extend_from_slice(&buffer[..read]),
                     }
                 }
-                kept.lock().unwrap().push(String::from_utf8_lossy(&request).into_owned());
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let answer = answer(&request);
+                kept.lock().unwrap().push(request);
                 let _ = stream.write_all(answer.as_bytes());
             }
         });

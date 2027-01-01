@@ -1,6 +1,8 @@
 //! Jellyfin servers. Sign-in exchanges the password for an access token; only
 //! the token is stored.
 
+use std::collections::HashMap;
+
 use anyhow::{Context as _, Result, anyhow};
 use serde::Deserialize;
 
@@ -104,6 +106,8 @@ impl Client {
 
     pub fn all_tracks(&self, source_id: &str) -> Result<Vec<Track>> {
         let mut tracks = Vec::new();
+        // Each song's album, by its id.
+        let mut albums = Vec::new();
         loop {
             let bytes = self.get(
                 &format!(
@@ -116,9 +120,50 @@ impl Client {
             )?;
             let items = parse_items(&bytes)?;
             let count = items.len();
-            tracks.extend(items.into_iter().map(|i| i.into_track(source_id)));
+            for item in items {
+                albums.push(item.album_id.clone());
+                tracks.push(item.into_track(source_id));
+            }
             if count < PAGE {
-                return Ok(tracks);
+                break;
+            }
+        }
+        // A newer server tells an album's loudness correction with each of its
+        // songs, an older one only with the album. One that has none for any
+        // song has not measured the albums either.
+        let has = |gain: fn(&Track) -> Option<f32>| tracks.iter().any(|track| gain(track).is_some());
+        if has(|track| track.gain_track) && !has(|track| track.gain_album) {
+            match self.album_gains() {
+                Ok(gains) => {
+                    for (track, album) in tracks.iter_mut().zip(&albums) {
+                        track.gain_album = album.as_ref().and_then(|id| gains.get(id)).copied();
+                    }
+                }
+                Err(err) => log::warn!("could not ask for the loudness of the albums: {err:#}"),
+            }
+        }
+        Ok(tracks)
+    }
+
+    /// The loudness correction of every album that has one, by the album's id.
+    fn album_gains(&self) -> Result<HashMap<String, f32>> {
+        let mut gains = HashMap::new();
+        let mut asked = 0;
+        loop {
+            let bytes = self.get(
+                &format!(
+                    "/Items?userId={}&IncludeItemTypes=MusicAlbum&Recursive=true&EnableImages=false\
+                     &EnableUserData=false&SortBy=SortName&StartIndex={asked}&Limit={PAGE}",
+                    encode(&self.user_id),
+                ),
+                64 * 1024 * 1024,
+            )?;
+            let items = parse_items(&bytes)?;
+            let count = items.len();
+            gains.extend(items.into_iter().filter_map(|album| Some((album.id, in_range(album.normalization_gain)?))));
+            asked += count;
+            if count < PAGE {
+                return Ok(gains);
             }
         }
     }
@@ -313,11 +358,13 @@ struct Item {
     date_created: Option<String>,
     album_primary_image_tag: Option<String>,
     #[serde(default)]
-    image_tags: std::collections::HashMap<String, String>,
+    image_tags: HashMap<String, String>,
     #[serde(default)]
     media_sources: Vec<MediaSource>,
-    /// The server's loudness correction for this track, in decibels.
+    /// The server's loudness correction for this track or album, in decibels.
     normalization_gain: Option<f32>,
+    /// The one of this track's album, which only newer servers tell.
+    album_normalization_gain: Option<f32>,
     #[serde(default, deserialize_with = "crate::sources::loose_year")]
     production_year: Option<u32>,
 }
@@ -379,7 +426,7 @@ impl Item {
             bit_depth: audio.and_then(|a| a.bit_depth).filter(|b| *b > 0),
             sample_rate: audio.and_then(|a| a.sample_rate).filter(|r| *r > 0),
             gain_track: self.normalization_gain,
-            gain_album: None,
+            gain_album: in_range(self.album_normalization_gain),
             year: self.production_year,
         }
     }
@@ -394,6 +441,11 @@ impl Item {
             picture_id.as_ref().and_then(|id| super::cover_path(&format!("jellyfin\n{source_id}\n{id}")).ok());
         (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), id: Some(self.id), picture_id, picture })
     }
+}
+
+/// An album's loudness correction, if it is one that can be meant.
+fn in_range(gain: Option<f32>) -> Option<f32> {
+    gain.filter(|gain| gain.abs() <= 40.)
 }
 
 fn parse_items(bytes: &[u8]) -> Result<Vec<Item>> {
@@ -493,6 +545,54 @@ mod tests {
             assert_eq!(crate::sources::tests::asked_twice(ask).0, times == 1);
             assert_eq!(server.asked_for().len(), times, "{status}");
         }
+    }
+
+    /// The gains of the songs in `songs`, from a server that answers with
+    /// `albums` when it is asked for those, and what it was asked for.
+    fn gains_of(songs: &str, albums: String) -> (Vec<(Option<f32>, Option<f32>)>, Vec<String>) {
+        let songs = StandIn::json(&format!(r#"{{"Items":[{songs}]}}"#));
+        let server = StandIn::answering(move |request| {
+            if request.contains("IncludeItemTypes=MusicAlbum") { albums.clone() } else { songs.clone() }
+        });
+        let tracks = client_of(&server.base).all_tracks("src").unwrap();
+        (tracks.iter().map(|track| (track.gain_track, track.gain_album)).collect(), server.asked_for())
+    }
+
+    #[test]
+    fn an_albums_loudness_is_taken_from_the_song_or_asked_for() {
+        // Told with the songs: nothing more is asked.
+        let songs = r#"{"Id":"i1","AlbumId":"a1","NormalizationGain":-7.5,"AlbumNormalizationGain":-6.25},
+            {"Id":"i2","AlbumId":"a2","NormalizationGain":-3},{"Id":"i3","AlbumNormalizationGain":900}"#;
+        let (gains, asked) = gains_of(songs, StandIn::json("{}"));
+        assert_eq!(gains, [(Some(-7.5), Some(-6.25)), (Some(-3.), None), (None, None)]);
+        assert_eq!(asked.len(), 1);
+
+        // Told only with the albums: they are asked for once.
+        let songs = r#"{"Id":"i1","AlbumId":"a1","NormalizationGain":-7.5},{"Id":"i2","AlbumId":"a1"},
+            {"Id":"i3","AlbumId":"a2","NormalizationGain":-3},{"Id":"i4","AlbumId":"a3"},{"Id":"i5"}"#;
+        let albums = r#"{"Items":[{"Id":"a1","Name":"One","NormalizationGain":-6.25},{"Id":"a2","Name":"Two"},
+            {"Id":"a3","Name":"Three","NormalizationGain":-900}]}"#;
+        let (gains, asked) = gains_of(songs, StandIn::json(albums));
+        assert_eq!(
+            gains,
+            [(Some(-7.5), Some(-6.25)), (None, Some(-6.25)), (Some(-3.), None), (None, None), (None, None)]
+        );
+        assert_eq!(asked.len(), 2);
+        let wanted = "GET /Items?userId=u1&IncludeItemTypes=MusicAlbum&Recursive=true&EnableImages=false\
+                      &EnableUserData=false&SortBy=SortName&StartIndex=0&Limit=500 HTTP/1.1";
+        assert_eq!(asked[1], wanted);
+
+        // Without an answer the songs are as they came.
+        let refused = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        for failure in [refused.to_string(), StandIn::json("<html>")] {
+            let (gains, asked) = gains_of(songs, failure);
+            assert_eq!(gains, [(Some(-7.5), None), (None, None), (Some(-3.), None), (None, None), (None, None)]);
+            assert_eq!(asked.len(), 2);
+        }
+
+        // A server that has measured nothing is not asked again.
+        let (gains, asked) = gains_of(r#"{"Id":"i1","AlbumId":"a1"}"#, StandIn::json(albums));
+        assert_eq!((gains, asked.len()), (vec![(None, None)], 1));
     }
 
     #[test]

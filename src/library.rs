@@ -509,6 +509,13 @@ pub fn parse_gain(text: &str) -> Option<f32> {
     number.parse::<f32>().ok().filter(|gain| gain.is_finite() && gain.abs() <= 40.)
 }
 
+/// An R128 tag value such as "-1674" as decibels. It counts in 256ths of one,
+/// and aims 5 dB lower than ReplayGain does.
+pub fn parse_r128(text: &str) -> Option<f32> {
+    let steps: i32 = text.trim().parse().ok()?;
+    Some(steps as f32 / 256. + 5.).filter(|gain| gain.abs() <= 40.)
+}
+
 /// One line of lyrics; `at` is its start in seconds when the lyrics are timed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LyricLine {
@@ -1272,6 +1279,15 @@ mod tests {
         assert_eq!(parse_gain(" 0.00 "), Some(0.));
         assert_eq!(parse_gain("loud"), None);
         assert_eq!(parse_gain("999 dB"), None);
+        assert_eq!(parse_gain("+3.2 dB"), Some(3.2));
+        assert_eq!(parse_gain("-7"), Some(-7.));
+        assert_eq!(parse_r128("-1674"), Some(-1674. / 256. + 5.));
+        assert_eq!(parse_r128(" 0 "), Some(5.));
+        assert_eq!(parse_r128("+256"), Some(6.));
+        // No whole number, and beyond 40 dB.
+        for odd in ["", "-6.54 dB", "1.5", "loud", "32767", "-32768", "99999999999"] {
+            assert_eq!(parse_r128(odd), None, "{odd}");
+        }
     }
 
     #[test]

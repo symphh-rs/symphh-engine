@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use lofty::file::{AudioFile as _, TaggedFileExt as _};
 use lofty::tag::{Accessor as _, ItemKey};
 
-use crate::library::{Locator, Track};
+use crate::library::{Locator, Track, parse_gain, parse_r128};
 
 const EXTENSIONS: [&str; 10] = ["mp3", "flac", "ogg", "oga", "opus", "m4a", "aac", "wav", "aiff", "wv"];
 
@@ -109,9 +109,14 @@ fn read_track(source_id: &str, path: PathBuf) -> Track {
                 if let Some(v) = tag.get_string(ItemKey::AlbumArtist).map(str::trim).filter(|s| !s.is_empty()) {
                     track.album_artist = v.to_string();
                 }
-                let gain = |key| tag.get_string(key).and_then(crate::library::parse_gain);
-                track.gain_track = gain(ItemKey::ReplayGainTrackGain);
-                track.gain_album = gain(ItemKey::ReplayGainAlbumGain);
+                // A file may have these in its second tag. Opus songs have
+                // their own kind of them.
+                let in_any = |key, parse: fn(&str) -> Option<f32>| {
+                    std::iter::once(tag).chain(file.tags()).find_map(|tag| tag.get_string(key).and_then(parse))
+                };
+                let gain = |replay_gain, r128| in_any(replay_gain, parse_gain).or_else(|| in_any(r128, parse_r128));
+                track.gain_track = gain(ItemKey::ReplayGainTrackGain, ItemKey::R128TrackGain);
+                track.gain_album = gain(ItemKey::ReplayGainAlbumGain, ItemKey::R128AlbumGain);
                 track.number = tag.track().unwrap_or(0);
                 track.year = tag.date().map(|date| u32::from(date.year)).filter(|year| *year > 0);
                 track.disc = tag.disk().unwrap_or(1);
@@ -160,6 +165,9 @@ pub fn lyrics(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lofty::config::WriteOptions;
+    use lofty::tag::{Tag, TagExt as _, TagType};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
     fn recognises_audio_extensions() {
@@ -167,6 +175,55 @@ mod tests {
         assert!(is_audio(Path::new("b.mp3")));
         assert!(!is_audio(Path::new("cover.jpg")));
         assert!(!is_audio(Path::new("noext")));
+    }
+
+    /// The levelling data read from a copy of a song with these tags and no others.
+    fn gains(song: &[u8], extension: &str, tags: &[(TagType, &[(ItemKey, &str)])]) -> (Option<f32>, Option<f32>) {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("symphh-gains-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let path = std::env::temp_dir().join(name).with_extension(extension);
+        std::fs::write(&path, song).unwrap();
+        for (kind, items) in tags {
+            let mut tag = Tag::new(*kind);
+            for (key, value) in *items {
+                assert!(tag.insert_text(*key, value.to_string()), "{key:?} in {kind:?}");
+            }
+            tag.save_to_path(&path, WriteOptions::default()).unwrap();
+        }
+        let track = read_track("s", path.clone());
+        std::fs::remove_file(&path).unwrap();
+        (track.gain_track, track.gain_album)
+    }
+
+    const OPUS: &[u8] = include_bytes!("../testdata/opus-stereo.opus");
+    const MP3: &[u8] = include_bytes!("../testdata/mp3-info.mp3");
+
+    #[test]
+    fn an_opus_songs_own_levelling_data_is_read() {
+        use ItemKey::{R128AlbumGain, R128TrackGain, ReplayGainTrackGain};
+        let of = |items: &[(ItemKey, &str)]| gains(OPUS, "opus", &[(TagType::VorbisComments, items)]);
+        assert_eq!(of(&[]), (None, None));
+        assert_eq!(of(&[(R128TrackGain, "-1280"), (R128AlbumGain, "256")]), (Some(0.), Some(6.)));
+        // ReplayGain comes first, each for itself, unless it cannot be read.
+        assert_eq!(
+            of(&[(R128TrackGain, "-1280"), (R128AlbumGain, "256"), (ReplayGainTrackGain, "+3.2 dB")]),
+            (Some(3.2), Some(6.))
+        );
+        assert_eq!(of(&[(R128TrackGain, "-1280"), (ReplayGainTrackGain, "loud")]), (Some(0.), None));
+        assert_eq!(of(&[(R128TrackGain, "loud"), (R128AlbumGain, "-32768")]), (None, None));
+    }
+
+    #[test]
+    fn levelling_data_is_found_in_a_files_second_tag() {
+        use ItemKey::{ReplayGainAlbumGain, ReplayGainTrackGain, TrackTitle};
+        let both = |first: &[(ItemKey, &str)], second: &[(ItemKey, &str)]| {
+            gains(MP3, "mp3", &[(TagType::Id3v2, first), (TagType::Ape, second)])
+        };
+        let (title, track, album) = ((TrackTitle, "Song"), ReplayGainTrackGain, ReplayGainAlbumGain);
+        assert_eq!(both(&[title], &[(track, "-7"), (album, "-6.54 dB")]), (Some(-7.), Some(-6.54)));
+        // The main tag's own counts, and the second gives what is missing there.
+        assert_eq!(both(&[title, (track, "-3 dB")], &[(track, "-7"), (album, "-8")]), (Some(-3.), Some(-8.)));
+        assert_eq!(both(&[title, (track, "-3 dB")], &[title]), (Some(-3.), None));
     }
 
     #[test]
