@@ -6,9 +6,9 @@ This is everything the player does that needs no window, as a Rust library:
 
 - **Sources and the library.** Reading folders and servers, one library across
   them, search, covers, playlists a server keeps.
-- **The sound.** Decoding, an equaliser, volume levelling from ReplayGain,
-  crossfade, gapless playback, a resampler, a limiter, and the mix of surround
-  songs down to stereo. Songs play at a quarter to four times their speed, at
+- **The sound.** Decoding, an equaliser, stereo width, volume levelling from
+  ReplayGain, crossfade, gapless playback, a resampler, a limiter, and the mix
+  of surround songs down to stereo. Songs play at a quarter to four times their speed, at
   their own pitch (with
   [timestretch](https://github.com/robmorgan/timestretch-rs)) or with the pitch
   moving along. Opus is played too, stereo, mono and surround.

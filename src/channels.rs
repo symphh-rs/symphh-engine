@@ -75,7 +75,7 @@ pub fn carrying(song: u16, output: u16) -> u16 {
 }
 
 /// Whether a song of `song` channels reaches an output of `output` as a left
-/// and a right, which is what Balance and Mono act on.
+/// and a right, which is what Balance, Mono and the stereo width act on.
 pub fn paired(song: u16, output: u16) -> bool {
     // A song passed on channel for channel to more than two has no such pair:
     // which of the output's channels is on which side is not known.
@@ -114,21 +114,22 @@ fn places(channels: u16) -> Option<&'static [Place]> {
 const SAFE: f64 = 1. - 4e-6;
 
 /// The song as two sides: what the left and the right take of each channel.
-fn sides(song: u16, surround: Surround) -> [Vec<f32>; 2] {
-    let Some(places) = places(song) else {
-        // A mono song is the same on both sides. Of anything else that has no
-        // layout, only the first two channels are known for what they are.
-        let (mut left, mut right) = (vec![0.; song as usize], vec![0.; song as usize]);
-        left[0] = 1.;
-        right[usize::from(song > 1)] = 1.;
-        return [left, right];
-    };
+fn sides(song: u16, surround: Surround) -> impl Fn(usize) -> (f32, f32) {
     // The centre and the surrounds 3 dB down, as broadcasters mix them (ITU-R BS.775).
     let part = std::f64::consts::FRAC_1_SQRT_2;
     let lfe = if surround.lfe { 0.5 } else { 0. };
-    let (left, right): (Vec<f64>, Vec<f64>) = places
-        .iter()
-        .map(|place| match place {
+    let places = places(song);
+    let side = move |channel: usize| -> (f64, f64) {
+        let Some(places) = places else {
+            // A mono song is the same on both sides. Of anything else that has no
+            // layout, only the first two channels are known for what they are.
+            return match channel {
+                0 => (1., if song == 1 { 1. } else { 0. }),
+                1 => (0., 1.),
+                _ => (0., 0.),
+            };
+        };
+        match places[channel] {
             Place::Left => (1., 0.),
             Place::Right => (0., 1.),
             Place::Centre => (part, part),
@@ -136,65 +137,78 @@ fn sides(song: u16, surround: Surround) -> [Vec<f32>; 2] {
             Place::BackCentre => (0.5, 0.5),
             Place::SurroundLeft => (part, 0.),
             Place::SurroundRight => (0., part),
-        })
-        .unzip();
-    let most = |of: fn(&[f64]) -> f64| of(&left).max(of(&right));
+        }
+    };
+    let most = |of: fn(f64) -> f64| {
+        let each = (0..song as usize).map(side);
+        let (left, right) = each.fold((0., 0.), |sum, (left, right)| (sum.0 + of(left), sum.1 + of(right)));
+        f64::max(left, right)
+    };
     let room = match surround.level {
-        MixLevel::Safe => SAFE / most(|side| side.iter().sum()),
-        MixLevel::Louder => 1. / most(|side| side.iter().map(|share| share * share).sum::<f64>().sqrt()),
+        _ if places.is_none() => 1.,
+        MixLevel::Safe => SAFE / most(|share| share),
+        MixLevel::Louder => 1. / most(|share| share * share).sqrt(),
         MixLevel::Loudest => 1.,
     };
-    [left, right].map(|side| side.iter().map(|share| (share * room) as f32).collect())
+    move |channel| {
+        let (left, right) = side(channel);
+        ((left * room) as f32, (right * room) as f32)
+    }
 }
 
 /// The settings this stage goes by.
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Asked {
     surround: Surround,
     mono: bool,
     /// -1.0 (all left) to 1.0 (all right).
     balance: f32,
+    /// How far apart the sides are: 0.0 (the same) to 2.0, 1.0 as they came.
+    width: f32,
 }
 
 impl Asked {
     fn of(effects: &Effects) -> Self {
         // A balance that is not a number is none.
         let balance = if effects.balance.is_nan() { 0. } else { effects.balance.clamp(-1., 1.) };
-        Self { surround: effects.surround, mono: effects.mono, balance }
+        Self { surround: effects.surround, mono: effects.mono, balance, width: effects.width }
     }
 }
 
 /// What each of the output's channels takes of each of the song's: `output`
-/// rows of `song` shares.
-fn shares(song: u16, output: u16, asked: Asked) -> Vec<f32> {
+/// rows of `song` shares. They go into `shares`, in the room it has: the audio
+/// thread may not ask for more.
+fn share_out(song: u16, output: u16, asked: Asked, shares: &mut Vec<f32>) {
     let (from, to) = (song as usize, output as usize);
-    let mut shares = vec![0.; from * to];
+    shares.clear();
+    shares.resize(from * to, 0.);
     if from == to && !paired(song, output) {
         for channel in 0..from {
             shares[channel * from + channel] = 1.;
         }
-        return shares;
+        return;
     }
-    let [mut left, mut right] = sides(song, asked.surround);
-    if to == 1 {
-        for (share, (left, right)) in shares.iter_mut().zip(left.iter().zip(&right)) {
-            *share = (left + right) / 2.;
+    let sides = sides(song, asked.surround);
+    for channel in 0..from {
+        let (mut left, mut right) = sides(channel);
+        if to == 1 {
+            shares[channel] = (left + right) / 2.;
+            continue;
         }
-        return shares;
-    }
-    if asked.mono {
-        for (left, right) in left.iter_mut().zip(&mut right) {
-            (*left, *right) = ((*left + *right) / 2., (*left + *right) / 2.);
+        if asked.mono {
+            (left, right) = ((left + right) / 2., (left + right) / 2.);
+        } else if asked.width != 1. {
+            // What both sides have in common stays, and what sets them apart
+            // is turned up or down.
+            let (middle, apart) = ((left + right) / 2., (left - right) / 2. * asked.width);
+            (left, right) = (middle + apart, middle - apart);
         }
+        // Balance only ever turns a side down, and comes after the others.
+        // Which of the output's channels is which speaker is not known past
+        // the first two, so the rest stay silent.
+        shares[channel] = left * (1. - asked.balance).min(1.);
+        shares[from + channel] = right * (1. + asked.balance).min(1.);
     }
-    // Balance only ever turns a side down, and comes after Mono.
-    left.iter_mut().for_each(|share| *share *= (1. - asked.balance).min(1.));
-    right.iter_mut().for_each(|share| *share *= (1. + asked.balance).min(1.));
-    // Which of the output's channels is which speaker is not known past the
-    // first two, so the others stay silent.
-    shares[..from].copy_from_slice(&left);
-    shares[from..2 * from].copy_from_slice(&right);
-    shares
 }
 
 /// How one of the output's channels is made.
@@ -207,25 +221,23 @@ enum Route {
     Mix,
 }
 
-fn routes(shares: &[f32], from: usize) -> Vec<Route> {
-    shares
-        .chunks(from)
-        .map(|row| {
-            let mut used = row.iter().enumerate().filter(|(_, share)| **share != 0.);
-            match (used.next(), used.next()) {
-                (None, _) => Route::Silent,
-                (Some((channel, share)), None) if *share == 1. => Route::Copy(channel),
-                _ => Route::Mix,
-            }
-        })
-        .collect()
+fn routes(shares: &[f32], from: usize) -> impl Iterator<Item = Route> {
+    shares.chunks(from).map(|row| {
+        let mut used = row.iter().enumerate().filter(|(_, share)| **share != 0.);
+        match (used.next(), used.next()) {
+            (None, _) => Route::Silent,
+            (Some((channel, share)), None) if *share == 1. => Route::Copy(channel),
+            _ => Route::Mix,
+        }
+    })
 }
 
-/// How long a change of the mix's settings, of Balance or of Mono takes, in seconds.
+/// How long a change of the mix's settings, of Balance, Mono or the stereo
+/// width takes, in seconds.
 const GLIDE: f32 = 0.05;
 
-/// A source in the output's channel count, whatever its own, with Balance and
-/// Mono applied to its left and right. It comes after the resampler, which so
+/// A source in the output's channel count, whatever its own, with the stereo
+/// width, Mono and Balance applied to its left and right. It comes after the resampler, which so
 /// converts a mono song once and still sees the song as decoded, and before
 /// the limiter, since a mix is where sound can go over.
 pub struct Fit<S> {
@@ -254,7 +266,7 @@ pub struct Fit<S> {
 impl<S: rodio::Source> Fit<S> {
     pub fn new(source: S, to: rodio::ChannelCount, shared: Arc<Shared>) -> Self {
         let mut seen = u64::MAX;
-        let asked = shared.newer(&mut seen, Asked::of).unwrap_or_default();
+        let asked = shared.newer(&mut seen, Asked::of).unwrap_or_else(|| Asked::of(&Effects::default()));
         Self {
             source,
             to: to.get() as usize,
@@ -291,18 +303,19 @@ impl<S: rodio::Source> Fit<S> {
             // Another layout begins as it is set; only a change of setting glides.
             self.from = from;
             self.asked = asked;
-            self.goal = shares(from as u16, self.to as u16, asked);
+            share_out(from as u16, self.to as u16, asked, &mut self.goal);
             self.shares.clone_from(&self.goal);
             self.left = 0;
-            self.routes = routes(&self.goal, from);
+            self.routes.clear();
+            self.routes.extend(routes(&self.goal, from));
         } else if asked != self.asked {
             self.asked = asked;
-            self.goal = shares(from as u16, self.to as u16, asked);
+            share_out(from as u16, self.to as u16, asked, &mut self.goal);
             // A setting that means nothing to this song changes nothing for it.
             if self.goal != self.shares {
                 self.left = (GLIDE * self.source.sample_rate().get() as f32).round().max(1.) as u32;
                 // On the way every channel is added up, also one that was or will be a plain copy.
-                self.routes = vec![Route::Mix; self.to];
+                self.routes.fill(Route::Mix);
             }
         }
         if self.left > 0 {
@@ -312,7 +325,8 @@ impl<S: rodio::Source> Fit<S> {
             self.left -= 1;
             if self.left == 0 {
                 self.shares.clone_from(&self.goal);
-                self.routes = routes(&self.goal, from);
+                self.routes.clear();
+                self.routes.extend(routes(&self.goal, from));
             }
         }
 
@@ -567,6 +581,74 @@ mod tests {
         let got = shares_with(2, 2, Effects { balance: 0.5, ..as_one() });
         assert_close(&got[0], &[0.25, 0.25], "left");
         assert_close(&got[1], &[0.5, 0.5], "right");
+    }
+
+    fn wide(width: f32) -> Effects {
+        Effects { width, ..Effects::default() }
+    }
+
+    #[test]
+    fn the_width_sets_the_sides_apart() {
+        let song = noise(1_000);
+        let heard = |effects: Effects| -> Vec<f32> { fit_with(buffer(2, song.clone()), 2, effects).collect() };
+        for width in [0., 0.5, 1.35, 2.] {
+            for (got, was) in heard(wide(width)).chunks(2).zip(song.chunks(2)) {
+                let (middle, apart) = ((was[0] + was[1]) / 2., (was[0] - was[1]) / 2. * width);
+                assert_close(got, &[middle + apart, middle - apart], &format!("at {width}"));
+            }
+        }
+        // At nothing both sides are the same, and as it came not a bit is changed.
+        assert!(heard(wide(0.)).chunks(2).all(|frame| frame[0] == frame[1]));
+        assert!(bits(&heard(wide(1.))) == bits(&song));
+        // Out of range it is brought into it, and what is no number is as it came.
+        assert!(bits(&heard(wide(-3.))) == bits(&heard(wide(0.))));
+        assert!(bits(&heard(wide(9.))) == bits(&heard(wide(2.))));
+        assert!(bits(&heard(wide(f32::NAN))) == bits(&song));
+        // Balance comes after it, and Mono leaves nothing for it to do.
+        let got = shares_with(2, 2, Effects { balance: 0.5, ..wide(2.) });
+        assert_close(&got[0], &[0.75, -0.25], "left");
+        assert_close(&got[1], &[-0.5, 1.5], "right");
+        assert!(bits(&heard(Effects { mono: true, ..wide(2.) })) == bits(&heard(as_one())));
+    }
+
+    #[test]
+    fn the_width_counts_only_where_the_sides_differ() {
+        // A mono song is the same on both sides at any width, bit for bit.
+        let song = noise(500);
+        for width in [0., 0.35, 1.9, 2.] {
+            let out: Vec<f32> = fit_with(buffer(1, song.clone()), 2, wide(width)).collect();
+            assert!(bits(&out) == bits(&song.iter().flat_map(|sample| [*sample; 2]).collect::<Vec<_>>()), "{width}");
+        }
+        // In the mix of a 5.1 song the centre stays, and the rest is moved.
+        let got = shares_with(6, 2, wide(2.));
+        assert_close(&got[0], &[1.5, -0.5, G, 0., 1.5 * G, -0.5 * G], "left");
+        assert_close(&got[1], &[-0.5, 1.5, G, 0., -0.5 * G, 1.5 * G], "right");
+        // Passed on channel for channel, or to one channel, there are no sides.
+        let song = noise(6 * 300);
+        let out: Vec<f32> = fit_with(buffer(6, song.clone()), 6, wide(2.)).collect();
+        assert!(bits(&out) == bits(&song));
+        assert_close(&shares_with(2, 1, wide(2.))[0], &[0.5, 0.5], "stereo to mono");
+    }
+
+    #[test]
+    fn a_change_of_width_glides_there_and_back() {
+        let shared = Arc::new(Shared::default());
+        let steady = buffer(2, [0.5, 0.3].repeat(RATE as usize));
+        let mut fitted = Fit::new(steady, NonZero::new(2).unwrap(), shared.clone());
+        let mut out: Vec<f32> = fitted.by_ref().take(9_600).collect();
+        for width in [2., 0., 1.] {
+            shared.set(&wide(width));
+            out.extend(fitted.by_ref().take(9_600));
+        }
+        // Half way after 25 ms, and there after 50.
+        for (change, from, to) in [(9_600, 0.5, 0.6), (19_200, 0.6, 0.4), (28_800, 0.4, 0.5)] {
+            let (half, there) = (out[change + 2_400], out[change + 4_800]);
+            assert!((half - (from + to) / 2.).abs() < 0.002 && (there - to).abs() < 1e-6, "{half}, {there}");
+        }
+        let step = out.iter().zip(&out[2..]).fold(0f32, |most, (a, b)| most.max((b - a).abs()));
+        assert!(step < 0.0002, "{step}");
+        // As it came again, bit for bit.
+        assert!(out[28_800 + 4_800..].chunks(2).all(|frame| frame == [0.5, 0.3]));
     }
 
     #[test]
@@ -933,6 +1015,7 @@ mod tests {
     fn settings_from_before_load_safe_and_without_the_lfe() {
         let effects: Effects = serde_json::from_str(r#"{"eq_on":true}"#).unwrap();
         assert_eq!(effects.surround, Surround { level: MixLevel::Safe, lfe: false });
+        assert_eq!(effects.width, 1.);
         let effects: Effects = serde_json::from_str(r#"{"surround":{"level":"louder","lfe":true}}"#).unwrap();
         assert_eq!(effects.surround, Surround { level: MixLevel::Louder, lfe: true });
         assert_eq!(serde_json::to_string(&of(MixLevel::Loudest)).unwrap(), r#"{"level":"loudest","lfe":false}"#);

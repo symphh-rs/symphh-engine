@@ -2,7 +2,8 @@
 //!
 //! Sound goes decoder (on a thread of its own while the song is still
 //! arriving, see `ahead`) → `Dsp` (levelling, equaliser) → `Resample` (to the
-//! output's rate) → `Fit` (to the output's channels; balance, mono) →
+//! output's rate) → `Fit` (to the output's channels; stereo width, mono,
+//! balance) →
 //! `Stretch` (another speed at the same pitch) → `Limit` (nothing over full
 //! volume) → `Faded` (the deck's fade, and its dip) → `Tap` (copy for the
 //! visualiser) → `Faded` (the volume) → one of the decks → the output device.
@@ -41,6 +42,8 @@ use crate::stretch::{FASTEST, SLOWEST, Stretch, Tempo, can_keep};
 pub const EQ_BANDS: [f32; 10] = [31., 62., 125., 250., 500., 1000., 2000., 4000., 8000., 16000.];
 /// How far a band (or the pre-amp) can be raised or cut, in decibels.
 pub const EQ_RANGE: f32 = 12.;
+/// The most the stereo width can be set to. The least is 0.0.
+pub const WIDEST: f32 = 2.;
 
 /// Named equaliser curves, in decibels per band.
 pub const EQ_PRESETS: [(&str, [f32; 10]); 10] = [
@@ -73,6 +76,9 @@ pub struct Effects {
     pub balance: f32,
     /// Play left and right as their average.
     pub mono: bool,
+    /// How far apart left and right are: 0.0 (the same on both) to `WIDEST`,
+    /// 1.0 being as they came. Mono leaves nothing for it to do.
+    pub width: f32,
     /// How songs at another rate than the output's are converted.
     pub resampling: Resampling,
     /// How songs with more than two channels are mixed down.
@@ -89,6 +95,7 @@ impl Default for Effects {
             preamp: 0.,
             balance: 0.,
             mono: false,
+            width: 1.,
             resampling: Resampling::default(),
             surround: Surround::default(),
         }
@@ -99,6 +106,7 @@ impl Effects {
     /// Settings with what is out of range brought into it.
     pub fn tidied(mut self) -> Self {
         self.resampling = self.resampling.tidied();
+        self.width = if self.width.is_nan() { 1. } else { self.width.clamp(0., WIDEST) };
         self.bands.iter_mut().for_each(|band| *band = band.tidied());
         self
     }
@@ -2226,15 +2234,25 @@ mod tests {
 
     #[test]
     fn a_change_of_the_effects_asks_for_no_room() {
-        let shared: Arc<Shared> = Arc::default();
         let full = vec![Band::peak(300., 3., 1.); MOST + 1];
-        let mut dsp = Dsp::new(tone(50., 6), shared.clone(), gain(0.));
-        for effects in [ten_bands(true, 9.), Effects { bands: full, ..a_shelf() }, a_shelf(), Effects::default()] {
-            shared.set(&effects);
-            let before = ASKED.get();
-            assert!(before > 0, "it counts");
-            dsp.by_ref().take(RATE as usize / 10 * 6).for_each(drop);
-            assert_eq!(ASKED.get(), before);
+        for channels in [1, 2, 6] {
+            let player = player(RATE);
+            let mut chain = player.chain(audio(RATE, channels, noise(channels, RATE as usize)), 0, 0.);
+            // Until there is as much in the visualiser's copy as it keeps.
+            chain.by_ref().take(RATE as usize / 2).for_each(drop);
+            for effects in [
+                ten_bands(true, 9.),
+                Effects { bands: full.clone(), balance: 0.5, ..a_shelf() },
+                Effects { width: 2., mono: false, ..a_shelf() },
+                Effects { mono: true, ..a_shelf() },
+                Effects::default(),
+            ] {
+                player.set_effects(&effects);
+                let before = ASKED.get();
+                assert!(before > 0, "it counts");
+                chain.by_ref().take(RATE as usize / 5).for_each(drop);
+                assert_eq!(ASKED.get(), before, "{channels} channels");
+            }
         }
     }
 

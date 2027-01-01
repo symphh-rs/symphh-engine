@@ -107,11 +107,14 @@ pub fn report(facts: &Facts) -> Report {
     // On with no band running a filter, it changes nothing.
     let equalising = !effects.running(song_rate).is_empty();
     let preamp = effects.preamp != 0.;
-    // Balance and Mono act on the left and right a song ends up as, and a mono
-    // song is one sound already. A song of unknown channels counts as touched.
+    // Balance, Mono and the stereo width act on the left and right a song ends
+    // up as, and a mono song is one sound already. A song of unknown channels
+    // counts as touched.
     let pair = song_channels.is_none_or(|song| paired(song, output.channels));
     let balance = effects.balance != 0. && pair;
-    let mono = effects.mono && pair && song_channels.is_none_or(|song| song > 1);
+    let sides = pair && song_channels.is_none_or(|song| song > 1);
+    let mono = effects.mono && sides;
+    let width = effects.width != 1. && sides && !mono;
     let speed = playback.speed != 1.;
     let resampling = song_rate.is_some_and(|rate| rate != output.rate);
     // What sympHH does to bring the song's channels to the output's. A song
@@ -129,6 +132,7 @@ pub fn report(facts: &Facts) -> Report {
         (gain != 0., "levelling"),
         (equalising, "equaliser"),
         (preamp, "pre-amp"),
+        (width, "stereo width"),
         (balance, "balance"),
         (mono, "mono"),
         (speed, "speed"),
@@ -228,18 +232,23 @@ pub fn report(facts: &Facts) -> Report {
         name: "Processing",
         value: FLOAT.into(),
         hint: None,
-        lines: vec![
-            Line { name: "Levelling", value: levelling, dim: gain == 0. },
-            Line { name: "Equaliser", value: equaliser, dim: !equalising },
-            Line { name: "Pre-amp", value: decibels(effects.preamp), dim: !preamp },
-            Line {
+        lines: [
+            Some(Line { name: "Levelling", value: levelling, dim: gain == 0. }),
+            Some(Line { name: "Equaliser", value: equaliser, dim: !equalising }),
+            Some(Line { name: "Pre-amp", value: decibels(effects.preamp), dim: !preamp }),
+            // Only there when it is set.
+            (effects.width != 1.).then(|| Line { name: "Stereo width", value: percent(effects.width), dim: !width }),
+            Some(Line {
                 name: "Balance, mono, speed",
                 value: if others.is_empty() { OFF.into() } else { others.join(DOT) },
                 dim: !(balance || mono || speed),
-            },
-            Line { name: "Channels", value: channels, dim: !mixing },
-            Line { name: "Limiter", value: limiter, dim: !limiting },
-        ],
+            }),
+            Some(Line { name: "Channels", value: channels, dim: !mixing }),
+            Some(Line { name: "Limiter", value: limiter, dim: !limiting }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
         dim: false,
     };
 
@@ -804,6 +813,31 @@ mod tests {
             assert!(report.changed.contains(&"balance") && report.changed.contains(&"mono"), "{song:?}");
             assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30% · Mono"));
         }
+    }
+
+    #[test]
+    fn the_stereo_width_is_told_of_when_it_is_set() {
+        let mut case = untouched();
+        assert!(case.report().stages[1].lines.iter().all(|line| line.name != "Stereo width"));
+        case.playback.effects.width = 1.35;
+        let report = case.report();
+        assert_eq!(report.changed, ["stereo width"]);
+        assert_eq!(says(&report.stages[1], "Stereo width"), lit("135%"));
+        // Mono, a mono song, and channels passed on as they are leave it nothing to do.
+        case.playback.effects.mono = true;
+        let report = case.report();
+        assert_eq!(report.changed, ["mono"]);
+        assert_eq!(says(&report.stages[1], "Stereo width"), dim("135%"));
+        case.playback.effects.mono = false;
+        for (song, output) in [(1, 2), (6, 6)] {
+            case.snapshot.song = Some((48_000, song));
+            case.snapshot.output.channels = output;
+            let report = case.report();
+            assert!(report.changed.is_empty(), "{song} on {output}: {:?}", report.changed);
+            assert_eq!(says(&report.stages[1], "Stereo width"), dim("135%"));
+        }
+        case.snapshot.output.channels = 2;
+        assert_eq!(case.report().changed, ["stereo width", "channels"]);
     }
 
     #[test]
