@@ -2786,6 +2786,32 @@ mod tests {
     }
 
     #[test]
+    fn another_key_or_speed_asks_for_no_room() {
+        let changes = [(1., 3.), (1., -6.), (4., 6.), (0.25, -6.), (1., 0.), (2., 0.), (4., -6.), (0.25, 3.5), (1., 6.)];
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            for begins in [0., 6.] {
+                let player = player(rate);
+                player.set_key(begins);
+                let mut chain = player.chain(audio(rate, 2, noise(2, rate as usize * 12)), 0, 0.);
+                // Until there is as much in every buffer as it gets.
+                chain.by_ref().take(rate as usize).for_each(drop);
+                for (nth, (speed, key)) in changes.into_iter().enumerate() {
+                    player.set_speed(speed, true);
+                    player.set_key(key);
+                    let before = ASKED.get();
+                    chain.by_ref().take(rate as usize / 2).for_each(drop);
+                    assert_eq!(ASKED.get(), before, "change {nth} from {begins} at {rate} Hz");
+                }
+                chain.try_seek(Duration::from_millis(11_500)).unwrap();
+                let before = ASKED.get();
+                // To the very end of it.
+                while chain.next().is_some() {}
+                assert_eq!(ASKED.get(), before, "after a jump, from {begins} at {rate} Hz");
+            }
+        }
+    }
+
+    #[test]
     fn a_change_of_volume_does_not_click() {
         for (rate, channels) in LAYOUTS {
             let (player, mut heard) = playing_into_the_mixer(rate);
