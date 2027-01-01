@@ -2036,6 +2036,15 @@ impl Player {
                 Err(RecvTimeoutError::Disconnected) => return Err(anyhow!("Can't seek in this track")),
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            // It ended first, and nobody would answer. Nor is the next song to
+            // jump there, so what is asked for is put back to the beginning.
+            if self.deck().player.empty() {
+                let begin = || drop(self.deck().player.try_seek(Duration::ZERO));
+                begin();
+                let _ = told.recv();
+                begin();
+                return Err(anyhow!("The song is over"));
+            }
             let begun = self.reports.borrow().pulse.count() > 0;
             if self.output_lost() || !begun && since.elapsed() >= BEGIN {
                 return Err(anyhow!("The sound output has stopped"));
@@ -4086,6 +4095,31 @@ mod tests {
         })
         .expect("it came back");
         assert!((at - 7.).abs() < 0.05, "{at}");
+    }
+
+    /// A song takes a seek every 5 ms, so it may end before it takes the last.
+    #[test]
+    fn a_seek_as_the_last_song_ends_is_answered() {
+        let system = System::default();
+        let player = system.player();
+        player.play(audio(48_000, 2, vec![0.2; 2 * 4_900]), 0., 0.);
+        system.hear(4_850);
+        let (tell, told) = channel();
+        let sought = std::thread::spawn(move || {
+            let result = player.seek(Duration::from_millis(50));
+            let _ = tell.send(());
+            (player, result)
+        });
+        // The seek is on its way by then, and the output reads on.
+        std::thread::sleep(Duration::from_millis(100));
+        system.hear(480);
+        told.recv_timeout(Duration::from_secs(1)).expect("an answer");
+        let (player, result) = sought.join().unwrap();
+        assert!(result.is_err() && player.finished());
+        // The next song begins at its beginning all the same.
+        player.play(hum(440., 1), 0., 0.);
+        system.hear(480);
+        assert!(player.position() <= Duration::from_millis(11), "{:?}", player.position());
     }
 
     #[test]
