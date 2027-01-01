@@ -216,7 +216,7 @@ pub struct Resample<S> {
 impl<S: rodio::Source> Resample<S> {
     pub fn new(source: S, to: u32, shared: Arc<Shared>, layout: Arc<Layout>) -> Self {
         let mut seen = u64::MAX;
-        let settings = shared.newer(&mut seen).unwrap_or_default().resampling;
+        let settings = shared.newer(&mut seen, |effects| effects.resampling).unwrap_or_default();
         let from = (source.sample_rate().get(), source.channels().get());
         let mut stage = Self {
             source,
@@ -322,8 +322,8 @@ impl<S: rodio::Source> Resample<S> {
     /// Make the next block. It stays empty when there is no sound left.
     fn fill(&mut self) {
         self.block.clear();
-        if let Some(effects) = self.shared.newer(&mut self.seen) {
-            self.settings = effects.resampling;
+        if let Some(settings) = self.shared.newer(&mut self.seen, |effects| effects.resampling) {
+            self.settings = settings;
         }
         while self.block.is_empty() && !self.ended {
             self.input.clear();
@@ -963,6 +963,6 @@ mod tests {
         assert_eq!(tidied(None).cutoff, None);
         // The player's settings are tidied on their way to the audio thread.
         let shared = told(Resampling { quality: Quality::Best, cutoff: Some(5.) });
-        assert_eq!(shared.newer(&mut { u64::MAX }).unwrap().resampling.cutoff, Some(0.99));
+        assert_eq!(shared.newer(&mut { u64::MAX }, |effects| effects.resampling.cutoff).unwrap(), Some(0.99));
     }
 }

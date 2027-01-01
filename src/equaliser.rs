@@ -71,19 +71,25 @@ impl Band {
 impl Effects {
     /// The bands of the equaliser that is chosen, whether it is on or not.
     pub fn bands(&self) -> Vec<Band> {
-        if self.parametric {
-            return self.bands.iter().take(MOST).copied().collect();
-        }
-        EQ_BANDS.iter().zip(self.eq).map(|(&hz, gain)| Band::peak(hz, gain, FIXED_Q)).collect()
+        self.each_band().collect()
     }
 
     /// Those that change a song of this rate, each with its place among all.
     /// None when the equaliser is off.
     pub fn running(&self, rate: Option<u32>) -> Vec<(usize, Band)> {
-        if !self.eq_on {
-            return Vec::new();
-        }
-        self.bands().into_iter().enumerate().filter(|(_, band)| band_runs(band.hz, band.gain, rate)).collect()
+        self.each_running(rate).collect()
+    }
+
+    fn each_band(&self) -> impl Iterator<Item = Band> {
+        let (fixed, free) = if self.parametric { (0, MOST) } else { (EQ_BANDS.len(), 0) };
+        let fixed = EQ_BANDS.iter().zip(self.eq).take(fixed).map(|(&hz, gain)| Band::peak(hz, gain, FIXED_Q));
+        fixed.chain(self.bands.iter().take(free).copied())
+    }
+
+    /// What `running` lists, for the audio thread, which may not ask for room for a list.
+    pub(crate) fn each_running(&self, rate: Option<u32>) -> impl Iterator<Item = (usize, Band)> {
+        let bands = self.each_band().enumerate().take(if self.eq_on { MOST } else { 0 });
+        bands.filter(move |(_, band)| band_runs(band.hz, band.gain, rate))
     }
 }
 

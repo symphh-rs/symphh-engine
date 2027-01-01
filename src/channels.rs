@@ -254,7 +254,7 @@ pub struct Fit<S> {
 impl<S: rodio::Source> Fit<S> {
     pub fn new(source: S, to: rodio::ChannelCount, shared: Arc<Shared>) -> Self {
         let mut seen = u64::MAX;
-        let asked = shared.newer(&mut seen).map_or(Asked::default(), |effects| Asked::of(&effects));
+        let asked = shared.newer(&mut seen, Asked::of).unwrap_or_default();
         Self {
             source,
             to: to.get() as usize,
@@ -286,7 +286,7 @@ impl<S: rodio::Source> Fit<S> {
         }
 
         // Pick up changed settings; never wait for the UI thread to finish writing them.
-        let asked = self.shared.newer(&mut self.seen).map_or(self.asked, |effects| Asked::of(&effects));
+        let asked = self.shared.newer(&mut self.seen, Asked::of).unwrap_or(self.asked);
         if from != self.from {
             // Another layout begins as it is set; only a change of setting glides.
             self.from = from;

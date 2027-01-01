@@ -5,7 +5,7 @@
 //! output's rate) → `Fit` (to the output's channels; balance, mono) →
 //! `Stretch` (another speed at the same pitch) → `Limit` (nothing over full
 //! volume) → `Faded` (the deck's fade) → `Tap` (copy for the visualiser) →
-//! one of two decks → the output device.
+//! `Faded` (the volume) → one of two decks → the output device.
 //! rodio is so handed sound it has nothing to convert, but for a speed that
 //! moves the pitch: that one is rodio's own.
 //! Two decks let one track fade out while the next fades in. The device
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ahead::{Ahead, Wait};
 use crate::channels::{Fit, Surround, carrying};
-use crate::equaliser::{Band, Biquad};
+use crate::equaliser::{Band, Biquad, MOST};
 use crate::limiter::{Held, Limit};
 use crate::resample::{Layout, Resample, Resampling};
 use crate::sources::{Arriving, Codec, sniff};
@@ -102,6 +102,20 @@ impl Effects {
         self.bands.iter_mut().for_each(|band| *band = band.tidied());
         self
     }
+
+    /// With room for all the bands there can be, for `copy`.
+    fn with_room() -> Self {
+        Self { bands: Vec::with_capacity(MOST), ..Self::default() }
+    }
+
+    /// Become the same as `other`, in the room there is: the audio thread may
+    /// not ask for more. Bands past the last that is run are left out.
+    fn copy(&mut self, other: &Self) {
+        let mut bands = std::mem::take(&mut self.bands);
+        bands.clear();
+        bands.extend(other.bands.iter().take(MOST));
+        *self = Self { bands, ..*other };
+    }
 }
 
 fn db(decibels: f32) -> f32 {
@@ -129,36 +143,67 @@ impl Shared {
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The effects, when they have changed since `seen` and are not being
-    /// written just now. Never waits, so the audio thread can ask.
-    pub(crate) fn newer(&self, seen: &mut u64) -> Option<Effects> {
+    /// What `take` has of the effects, when they have changed since `seen` and
+    /// are not being written just now. Never waits, so the audio thread can ask.
+    pub(crate) fn newer<T>(&self, seen: &mut u64, take: impl FnOnce(&Effects) -> T) -> Option<T> {
         let version = self.version.load(Ordering::Relaxed);
         if version == *seen {
             return None;
         }
-        let effects = self.effects.try_lock().ok()?.clone();
+        let effects = self.effects.try_lock().ok()?;
         *seen = version;
-        Some(effects)
+        Some(take(&effects))
     }
 }
 
-/// A deck's fade: the level it is heading for (0.0..=1.0) and how many
-/// seconds a full swing takes. Stored as bits so the audio thread never waits.
+/// A level of a deck's (0.0..=1.0): where it is, where it is heading, and how
+/// many seconds a full swing takes. Stored as bits so the audio thread, which
+/// moves it on, never waits.
 struct Fade {
+    level: AtomicU32,
     target: AtomicU32,
     seconds: AtomicU32,
 }
 
 impl Fade {
     fn new() -> Self {
-        Self { target: AtomicU32::new(1f32.to_bits()), seconds: AtomicU32::new(0.1f32.to_bits()) }
+        let bits = |value: f32| AtomicU32::new(value.to_bits());
+        Self { level: bits(1.), target: bits(1.), seconds: bits(0.1) }
     }
 
+    fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// Head for a level from wherever it is.
     fn set(&self, target: f32, seconds: f32) {
         self.seconds.store(seconds.max(0.005).to_bits(), Ordering::Relaxed);
         self.target.store(target.to_bits(), Ordering::Relaxed);
     }
+
+    /// Be there at once. For a deck that is silent: in a song it would click.
+    fn put(&self, level: f32) {
+        // Should the audio thread be moving the level just now, it goes the rest of the way.
+        self.set(level, 0.);
+        self.level.store(level.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The level one frame on, of which there are `rate` a second. For the
+    /// audio thread alone.
+    fn step(&self, rate: u32) -> f32 {
+        let (level, target) = (self.level(), f32::from_bits(self.target.load(Ordering::Relaxed)));
+        if level == target {
+            return level;
+        }
+        let step = 1. / (f32::from_bits(self.seconds.load(Ordering::Relaxed)) * rate as f32);
+        let level = if level < target { (level + step).min(target) } else { (level - step).max(target) };
+        self.level.store(level.to_bits(), Ordering::Relaxed);
+        level
+    }
 }
+
+/// How long a change of the volume takes, in seconds.
+const VOLUME_GLIDE: f32 = 0.03;
 
 /// One song's levelling gain in decibels, which can be changed while it plays.
 /// Stored as bits so the audio thread never waits.
@@ -178,8 +223,92 @@ impl Gain {
     }
 }
 
-/// How long a change of a song's gain takes.
+/// How long a change of a song's gain or of the pre-amp takes, in seconds.
 const GAIN_GLIDE: f32 = 0.05;
+/// How long the sound takes to pass from one set of filters to another.
+const CROSSING: f32 = 0.03;
+
+/// A factor on its way to another one, a little with every frame.
+struct Glide {
+    now: f32,
+    goal: f32,
+    /// Frames it still takes. Counted, so that it gets there even when a step
+    /// is too small to change it.
+    left: u32,
+}
+
+impl Glide {
+    fn at(level: f32) -> Self {
+        Self { now: level, goal: level, left: 0 }
+    }
+
+    /// Head for `goal`, to be there in so many frames.
+    fn to(&mut self, goal: f32, frames: u32) {
+        self.goal = goal;
+        self.left = frames;
+    }
+
+    /// The factor one frame on.
+    fn step(&mut self) -> f32 {
+        if self.left > 0 {
+            self.now += (self.goal - self.now) / self.left as f32;
+            self.left -= 1;
+            if self.left == 0 {
+                self.now = self.goal;
+            }
+        }
+        self.now
+    }
+}
+
+/// The filters of the bands that run.
+struct Filters {
+    /// Which of the two equalisers the bands are of.
+    parametric: bool,
+    /// Each with its place in the equaliser.
+    bands: Vec<(usize, Band)>,
+    /// A filter for each band, for the first channel, then the next.
+    filters: Vec<Biquad>,
+}
+
+impl Filters {
+    /// None yet, with room for all there can be: the audio thread may not ask for more.
+    fn with_room(channels: u16) -> Self {
+        let filters = Vec::with_capacity(MOST * channels as usize);
+        Self { parametric: false, bands: Vec::with_capacity(MOST), filters }
+    }
+
+    /// Become those for these effects and this layout. A band that ran
+    /// `before` goes on from where it was.
+    fn set(&mut self, effects: &Effects, (channels, rate): (u16, u32), before: &Self) {
+        self.parametric = effects.parametric;
+        self.bands.clear();
+        self.bands.extend(effects.each_running(Some(rate)));
+        self.filters.clear();
+        for channel in 0..channels as usize {
+            let was = before.filters.get(channel * before.bands.len()..).unwrap_or_default();
+            for (place, band) in &self.bands {
+                let new = Biquad::new(*band, rate as f32);
+                let old = before.bands.iter().zip(was).find(|((at, _), _)| at == place);
+                let old = old.filter(|_| before.parametric == self.parametric);
+                self.filters.push(old.map_or(new, |(_, old)| new.after(old)));
+            }
+        }
+    }
+
+    fn run(&mut self, channel: usize, sample: f32) -> f32 {
+        let each = self.bands.len();
+        if each == 0 {
+            return sample;
+        }
+        let filters = &mut self.filters[channel * each..][..each];
+        filters.iter_mut().fold(f64::from(sample), |sound, filter| filter.run(sound)) as f32
+    }
+
+    fn forget(&mut self) {
+        self.filters.iter_mut().for_each(Biquad::forget);
+    }
+}
 
 /// Applies levelling and the equaliser to a source. Balance and Mono come
 /// later, in `Fit`, once the song is a left and a right.
@@ -188,20 +317,22 @@ struct Dsp<S> {
     shared: Arc<Shared>,
     /// This track's own gain (volume levelling), as it is asked for.
     gain: Arc<Gain>,
-    /// What was last asked for (`None` until the first frame), and as a
-    /// multiplier where the gain is heading, where it is, and how far it moves
-    /// each frame.
-    asked: Option<f32>,
-    goal: f32,
-    level: f32,
-    step: f32,
+    /// The gain and the pre-amp that were last asked for, in decibels, and
+    /// the two as one multiplier.
+    asked: (f32, f32),
+    level: Glide,
     seen: u64,
     effects: Effects,
+    /// The song has begun, with the effects as they were set by then. Only
+    /// later changes glide.
+    begun: bool,
     /// The stream layout the filters were built for.
     layout: (u16, u32),
-    /// Per channel, the filters of the bands that run, each with the band's
-    /// place in the equaliser.
-    filters: Vec<Vec<(usize, Biquad)>>,
+    filters: Filters,
+    /// The filters before the last change, and for how many more frames they
+    /// are heard as well, less and less.
+    before: Filters,
+    crossing: u32,
     /// One processed frame waiting to be handed out, and how much of it has been.
     frame: Vec<f32>,
     given: usize,
@@ -209,38 +340,51 @@ struct Dsp<S> {
 
 impl<S: rodio::Source> Dsp<S> {
     fn new(source: S, shared: Arc<Shared>, gain: Arc<Gain>) -> Self {
+        let channels = source.channels().get();
         Self {
             source,
             shared,
             gain,
-            asked: None,
-            goal: 1.,
-            level: 1.,
-            step: 0.,
+            asked: (0., 0.),
+            level: Glide::at(1.),
             // Guaranteed to differ, so the first frame loads the effects.
             seen: u64::MAX,
-            effects: Effects::default(),
+            effects: Effects::with_room(),
+            begun: false,
             layout: (0, 0),
-            filters: Vec::new(),
-            frame: Vec::new(),
+            filters: Filters::with_room(channels),
+            before: Filters::with_room(channels),
+            crossing: 0,
+            frame: Vec::with_capacity(channels as usize),
             given: 0,
         }
     }
 
-    fn rebuild_filters(&mut self) {
-        let (channels, rate) = self.layout;
-        let bands = self.effects.running(Some(rate));
-        let before = std::mem::take(&mut self.filters);
-        let of_channel = |channel: usize| {
-            let was = before.get(channel).map_or(&[][..], Vec::as_slice);
-            let filter = |&(place, band): &(usize, Band)| {
-                let new = Biquad::new(band, rate as f32);
-                let old = was.iter().find(|(at, _)| *at == place);
-                (place, old.map_or(new, |(_, old)| new.after(old)))
-            };
-            bands.iter().map(filter).collect()
-        };
-        self.filters = (0..channels as usize).map(of_channel).collect();
+    /// Pick up changed settings; never wait for the UI thread to finish writing them.
+    fn follow(&mut self, channels: u16, rate: u32) {
+        let begun = self.begun;
+        let frames = |seconds: f32| (seconds * rate as f32).round().max(1.) as u32;
+        let same_layout = (channels, rate) == self.layout;
+        // One change is carried through before the next is looked at.
+        let changed = self.crossing == 0 && self.shared.newer(&mut self.seen, |new| self.effects.copy(new)).is_some();
+        self.begun = self.seen != u64::MAX;
+        let runs = |filters: &Filters| self.effects.each_running(Some(rate)).eq(filters.bands.iter().copied());
+        if !same_layout || (changed && !runs(&self.filters)) {
+            self.layout = (channels, rate);
+            std::mem::swap(&mut self.filters, &mut self.before);
+            self.filters.set(&self.effects, self.layout, &self.before);
+            self.crossing = if begun && same_layout { frames(CROSSING) } else { 0 };
+        }
+        let asked = (self.gain.db(), self.effects.preamp);
+        if !begun || asked != self.asked {
+            self.asked = asked;
+            let goal = db(asked.0) * db(asked.1);
+            if begun {
+                self.level.to(goal, frames(GAIN_GLIDE));
+            } else {
+                self.level = Glide::at(goal);
+            }
+        }
     }
 
     /// Read and process the next frame (one sample per channel). False at the end.
@@ -257,43 +401,17 @@ impl<S: rodio::Source> Dsp<S> {
         // Zero, but for a seek that came in the middle of a frame.
         self.given %= channels as usize;
 
-        // Pick up changed settings; never wait for the UI thread to finish writing them.
-        let mut rebuild = (channels, rate) != self.layout;
-        if let Some(effects) = self.shared.newer(&mut self.seen) {
-            rebuild |= effects.eq_on != self.effects.eq_on
-                || effects.eq != self.effects.eq
-                || effects.parametric != self.effects.parametric
-                || effects.bands != self.effects.bands;
-            self.effects = effects;
-        }
-        if rebuild {
-            self.layout = (channels, rate);
-            self.rebuild_filters();
-        }
-
-        let asked = self.gain.db();
-        if self.asked != Some(asked) {
-            self.goal = db(asked);
-            if self.asked.is_none() {
-                // The song starts at its gain; only later changes glide.
-                self.level = self.goal;
-            }
-            self.step = (self.goal - self.level) / (GAIN_GLIDE * rate as f32);
-            self.asked = Some(asked);
-        }
-        if self.level != self.goal {
-            let next = self.level + self.step;
-            self.level = if self.step > 0. { next.min(self.goal) } else { next.max(self.goal) };
-        }
-
-        let gain = self.level * db(self.effects.preamp);
-        for (sample, bands) in self.frame.iter_mut().zip(&mut self.filters) {
-            *sample *= gain;
-            if !bands.is_empty() {
-                let through = bands.iter_mut().fold(f64::from(*sample), |sound, (_, band)| band.run(sound));
-                *sample = through as f32;
+        self.follow(channels, rate);
+        let gain = self.level.step();
+        let before = self.crossing as f32 / (CROSSING * rate as f32).round().max(1.);
+        for (channel, sample) in self.frame.iter_mut().enumerate() {
+            let sound = *sample * gain;
+            *sample = self.filters.run(channel, sound);
+            if self.crossing > 0 {
+                *sample += (self.before.run(channel, sound) - *sample) * before;
             }
         }
+        self.crossing = self.crossing.saturating_sub(1);
         true
     }
 }
@@ -337,21 +455,22 @@ impl<S: rodio::Source> rodio::Source for Dsp<S> {
         // rodio may seek in the middle of a frame. What is left of it goes, but
         // `given` stays, so that the next sample is for the channel whose turn it is.
         self.frame.clear();
-        for bands in &mut self.filters {
-            bands.iter_mut().for_each(|(_, band)| band.forget());
-        }
+        self.filters.forget();
+        self.crossing = 0;
         Ok(())
     }
 }
 
-/// Applies the deck's fade to a source. It comes after the resampler, which
-/// reads ahead: a fade put before it would be heard late. It comes after the
-/// limiter too, which would undo part of a loud song's fade, and let two loud
-/// songs in a crossfade add up to more than full volume.
+/// Applies a level of the deck's to a source: its fade, and the volume. The
+/// fade comes after the resampler, which reads ahead: a fade put before it
+/// would be heard late. It comes after the limiter too, which would undo part
+/// of a loud song's fade, and let two loud songs in a crossfade add up to more
+/// than full volume. The volume comes last, so that the visualiser's copy is
+/// as large at any volume.
 struct Faded<S> {
     source: S,
     fade: Arc<Fade>,
-    /// The fade level right now.
+    /// The level of the current frame.
     level: f32,
     /// How much of the current frame has been given. A seek leaves it as it
     /// is: what comes next is for the channel whose turn it is.
@@ -359,18 +478,8 @@ struct Faded<S> {
 }
 
 impl<S: rodio::Source> Faded<S> {
-    fn new(source: S, fade: Arc<Fade>, start_level: f32) -> Self {
-        Self { source, fade, level: start_level, given: 0 }
-    }
-
-    /// Move the level towards its target at the deck's pace, by one frame.
-    fn step(&mut self) {
-        let target = f32::from_bits(self.fade.target.load(Ordering::Relaxed));
-        if self.level != target {
-            let rate = self.source.sample_rate().get() as f32;
-            let step = 1. / (f32::from_bits(self.fade.seconds.load(Ordering::Relaxed)) * rate);
-            self.level = if self.level < target { (self.level + step).min(target) } else { (self.level - step).max(target) };
-        }
+    fn new(source: S, fade: Arc<Fade>) -> Self {
+        Self { source, fade, level: 0., given: 0 }
     }
 }
 
@@ -382,7 +491,7 @@ impl<S: rodio::Source> Iterator for Faded<S> {
         let channels = self.source.channels().get();
         let sample = self.source.next()?;
         if self.given == 0 {
-            self.step();
+            self.level = self.fade.step(self.source.sample_rate().get());
         }
         self.given = (self.given + 1) % channels;
         Some(sample * self.level)
@@ -885,6 +994,22 @@ const GIVE_BACK: Duration = Duration::from_secs(1);
 struct Deck {
     player: rodio::Player,
     fade: Arc<Fade>,
+    /// The volume. rodio's own stays at full, as it changes in one step.
+    volume: Arc<Fade>,
+}
+
+impl Deck {
+    fn new(player: rodio::Player) -> Self {
+        Self { player, fade: Arc::new(Fade::new()), volume: Arc::new(Fade::new()) }
+    }
+
+    /// Take out all that is loaded. Waits until the output has read on.
+    fn clear(&self) {
+        self.player.stop();
+        if !self.player.empty() {
+            self.player.sleep_until_end();
+        }
+    }
 }
 
 /// Take back the decks' sounds from an output that has been closed. False when
@@ -1083,10 +1208,7 @@ impl Player {
 
     fn with_decks(first: rodio::Player, second: rodio::Player, output: Output) -> Self {
         Self {
-            decks: [
-                Deck { player: first, fade: Arc::new(Fade::new()) },
-                Deck { player: second, fade: Arc::new(Fade::new()) },
-            ],
+            decks: [Deck::new(first), Deck::new(second)],
             active: Cell::new(0),
             retiring: Cell::new(None),
             recent: Arc::default(),
@@ -1112,7 +1234,7 @@ impl Player {
     }
 
     /// Wrap decoded audio in the processing chain for one deck.
-    fn chain(&self, audio: Audio, deck: usize, gain_db: f32, start_level: f32) -> impl rodio::Source + Send + 'static {
+    fn chain(&self, audio: Audio, deck: usize, gain_db: f32) -> impl rodio::Source + Send + 'static {
         self.started.set(self.started.get() + 1);
         let (layout, held) = (Arc::<Layout>::default(), Arc::<Held>::default());
         let gain = Arc::new(Gain::new(gain_db));
@@ -1134,14 +1256,16 @@ impl Player {
         let fitted = Fit::new(resampled, channels, self.shared.clone());
         let stretched = Stretch::new(fitted, tempo, audio.wait);
         let limited = Limit::new(stretched, held.clone());
-        Tap {
-            source: Faded::new(limited, self.decks[deck].fade.clone(), start_level),
+        let Deck { fade, volume, .. } = &self.decks[deck];
+        let copied = Tap {
+            source: Faded::new(limited, fade.clone()),
             recent: self.recent.clone(),
             id: self.started.get(),
             layout,
             held,
             frame: (0., 0),
-        }
+        };
+        Faded::new(copied, volume.clone())
     }
 
     /// Start a track now, replacing whatever plays. With `crossfade` seconds
@@ -1152,11 +1276,12 @@ impl Player {
         let blend = crossfade > 0. && !self.decks[old].player.empty() && !self.decks[old].player.is_paused();
         if blend {
             let new = 1 - old;
-            self.decks[new].player.stop();
+            self.decks[new].clear();
+            self.decks[new].fade.put(0.);
             self.decks[new].fade.set(1., crossfade);
             self.decks[old].fade.set(0., crossfade);
             self.retiring.set(Some((old, Instant::now() + Duration::from_secs_f32(crossfade + 0.1))));
-            self.decks[new].player.append(self.chain(audio, new, gain_db, 0.));
+            self.decks[new].player.append(self.chain(audio, new, gain_db));
             self.decks[new].player.play();
             self.active.set(new);
         } else {
@@ -1167,8 +1292,9 @@ impl Player {
             if let Ok(mut recent) = self.recent.lock() {
                 recent.samples.clear();
             }
-            self.deck().fade.set(1., 0.05);
-            self.deck().player.append(self.chain(audio, old, gain_db, 1.));
+            self.deck().clear();
+            self.deck().fade.put(1.);
+            self.deck().player.append(self.chain(audio, old, gain_db));
             self.deck().player.play();
         }
         self.current.set(self.started.get());
@@ -1177,7 +1303,7 @@ impl Player {
     /// Line a track up to follow the current one with no gap.
     pub fn queue(&self, audio: Audio, gain_db: f32) {
         let deck = self.active.get();
-        self.decks[deck].player.append(self.chain(audio, deck, gain_db, 1.));
+        self.decks[deck].player.append(self.chain(audio, deck, gain_db));
     }
 
     /// How many tracks the current deck holds: the playing one plus any queued.
@@ -1336,8 +1462,15 @@ impl Player {
 
     /// 0.0..=1.0
     pub fn set_volume(&self, volume: f32) {
-        for deck in &self.decks {
-            deck.player.set_volume(volume.clamp(0., 1.));
+        let volume = volume.clamp(0., 1.);
+        for Deck { player, volume: now, .. } in &self.decks {
+            if player.empty() || player.is_paused() {
+                // Not to be heard going there when the music goes on.
+                now.put(volume);
+            } else {
+                // So fast that it is there in this time, however far it is.
+                now.set(volume, VOLUME_GLIDE / (volume - now.level()).abs().max(0.001));
+            }
         }
     }
 
@@ -1644,7 +1777,7 @@ mod tests {
     fn a_surround_aac_song_is_mixed_like_any_other() {
         let player = player(48_000);
         let song = Audio::from_bytes(include_bytes!("testdata/aac-5.1.m4a").to_vec()).unwrap();
-        let out: Vec<f32> = player.chain(song, 0, 0., 1.).collect();
+        let out: Vec<f32> = player.chain(song, 0, 0.).collect();
         // Each side has its front, the centre and its surround, and no LFE.
         assert_eq!(tones_in(&out, 2, 48_000), [[300., 700., 900.], [500., 700., 1100.]]);
     }
@@ -1653,13 +1786,17 @@ mod tests {
 
     /// One second of a tone, on `channels` channels.
     fn tone(hz: f32, channels: u16) -> rodio::buffer::SamplesBuffer {
-        let samples: Vec<f32> = (0..RATE)
+        tone_at(RATE, hz, channels)
+    }
+
+    fn tone_at(rate: u32, hz: f32, channels: u16) -> rodio::buffer::SamplesBuffer {
+        let samples: Vec<f32> = (0..rate)
             .flat_map(|i| {
-                let value = 0.2 * (2. * std::f32::consts::PI * hz * i as f32 / RATE as f32).sin();
+                let value = 0.2 * (2. * std::f32::consts::PI * hz * i as f32 / rate as f32).sin();
                 std::iter::repeat_n(value, channels as usize)
             })
             .collect();
-        rodio::buffer::SamplesBuffer::new(NonZero::new(channels).unwrap(), NonZero::new(RATE).unwrap(), samples)
+        rodio::buffer::SamplesBuffer::new(NonZero::new(channels).unwrap(), NonZero::new(rate).unwrap(), samples)
     }
 
     /// Run a tone through the processing stage and the limiter and return what comes out.
@@ -1726,7 +1863,7 @@ mod tests {
         // Steady sound: stereo and 5.1 louder on the left, so that Mono shows.
         let songs = [(1, vec![0.4]), (2, vec![0.4, 0.2]), (6, vec![0.4, 0.2, 0., 0., 0., 0.])];
         let heard = |channels: u16, frame: &Vec<f32>| -> (f32, f32) {
-            let out: Vec<f32> = player.chain(audio(48_000, channels, frame.repeat(4_800)), 0, 0., 1.).collect();
+            let out: Vec<f32> = player.chain(audio(48_000, channels, frame.repeat(4_800)), 0, 0.).collect();
             assert_eq!(out.len(), 9_600, "{channels} channels");
             let last = &out[out.len() - 2..];
             assert!(out.chunks(2).all(|frame| frame == last), "{channels} channels: steady all through");
@@ -1753,8 +1890,9 @@ mod tests {
     #[test]
     fn fades_in_at_the_decks_pace() {
         let fade = Arc::new(Fade::new());
+        fade.put(0.);
         fade.set(1., 0.5);
-        let out: Vec<f32> = Faded::new(tone(1000., 1), fade, 0.).collect();
+        let out: Vec<f32> = Faded::new(tone(1000., 1), fade).collect();
         let loudest = |range: std::ops::Range<usize>| out[range].iter().fold(0f32, |m, v| m.max(v.abs()));
         // Silent at the start, about half way after a quarter second, full after half a second.
         assert!(loudest(0..200) < 0.01);
@@ -1769,7 +1907,7 @@ mod tests {
         let shared: Arc<Shared> = Arc::default();
         let fade = Arc::new(Fade::new());
         let processed = Dsp::new(tone(1000., 1), shared.clone(), gain(0.));
-        let mut faded = Faded::new(Resample::new(processed, 48_000, shared, Arc::default()), fade.clone(), 1.);
+        let mut faded = Faded::new(Resample::new(processed, 48_000, shared, Arc::default()), fade.clone());
         faded.by_ref().take(12_000).for_each(drop);
         fade.set(0., 0.1);
         let out: Vec<f32> = faded.collect();
@@ -1794,8 +1932,8 @@ mod tests {
     #[test]
     fn a_fade_turns_down_a_limited_song() {
         let player = player(48_000);
-        player.decks[0].fade.set(0.5, 0.1);
-        let out: Vec<f32> = player.chain(Audio::of(Box::new(tone(1000., 2))), 0, TO_TWICE_FULL, 0.5).collect();
+        player.decks[0].fade.put(0.5);
+        let out: Vec<f32> = player.chain(Audio::of(Box::new(tone(1000., 2))), 0, TO_TWICE_FULL).collect();
         assert!((peak(&out) - 0.5).abs() < 0.01, "{}", peak(&out));
     }
 
@@ -1803,9 +1941,10 @@ mod tests {
     fn two_boosted_decks_in_a_crossfade_stay_within_full_volume() {
         let player = player(48_000);
         player.decks[0].fade.set(0., 0.5);
+        player.decks[1].fade.put(0.);
         player.decks[1].fade.set(1., 0.5);
-        let chain = |deck, level| player.chain(Audio::of(Box::new(tone(1000., 2))), deck, TO_TWICE_FULL, level);
-        let mixed: Vec<f32> = chain(0, 1.).zip(chain(1, 0.)).map(|(old, new)| old + new).collect();
+        let chain = |deck| player.chain(Audio::of(Box::new(tone(1000., 2))), deck, TO_TWICE_FULL);
+        let mixed: Vec<f32> = chain(0).zip(chain(1)).map(|(old, new)| old + new).collect();
         let loudest = mixed.iter().fold(0f32, |m, v| m.max(v.abs()));
         assert!((0.99..=1.001).contains(&loudest), "{loudest}");
     }
@@ -1918,6 +2057,173 @@ mod tests {
         handle.set(-6.02);
         let loudest = dsp.take(200).fold(0f32, |m, v| m.max(v.abs()));
         assert!((loudest - 0.1).abs() < 0.005, "{loudest}");
+    }
+
+    /// What is set in the middle of a song is not to be heard as a click: no
+    /// step from one sample to the next is larger than a tone of 50 Hz this
+    /// loud takes, and the share of a change that falls on one frame.
+    #[track_caller]
+    fn assert_no_click(out: &[f32], rate: u32, channels: u16, what: &str) {
+        let most = out.iter().fold(0f32, |most, x| most.max(x.abs()));
+        let next = &out[channels as usize..];
+        let largest = out.iter().zip(next).fold(0f32, |largest, (a, b)| largest.max((b - a).abs()));
+        let allowed = 1.1 * most * std::f32::consts::TAU * 50. / rate as f32 + most / (0.02 * rate as f32);
+        assert!(largest < allowed, "{what}, {channels} channels at {rate} Hz: a step of {largest}, not under {allowed}");
+    }
+
+    /// The layouts a change is tried in.
+    const LAYOUTS: [(u32, u16); 6] = [(44_100, 1), (44_100, 2), (44_100, 6), (192_000, 1), (192_000, 2), (192_000, 6)];
+
+    /// The ten bands with the lowest three at this many decibels.
+    fn ten_bands(eq_on: bool, low: f32) -> Effects {
+        let mut eq = [0.; 10];
+        eq[..3].fill(low);
+        Effects { eq_on, eq, ..Effects::default() }
+    }
+
+    fn a_shelf() -> Effects {
+        let shelf = Band { shape: Shape::LowShelf, hz: 200., gain: 12., q: 0.7 };
+        Effects { eq_on: true, parametric: true, bands: vec![shelf], ..Effects::default() }
+    }
+
+    #[test]
+    fn a_change_of_the_effects_does_not_click() {
+        let preamp = |preamp: f32| Effects { preamp, ..Effects::default() };
+        let changes = [
+            ("the pre-amp down", preamp(0.), preamp(-12.)),
+            ("the pre-amp up", preamp(-12.), preamp(6.)),
+            ("the equaliser on", ten_bands(false, 9.), ten_bands(true, 9.)),
+            ("the equaliser off", ten_bands(true, 9.), ten_bands(false, 9.)),
+            ("another curve", ten_bands(true, 9.), ten_bands(true, -12.)),
+            ("a flat curve", ten_bands(true, 9.), ten_bands(true, 0.)),
+            ("bands of one's own", ten_bands(true, -12.), a_shelf()),
+            ("and the ten again", a_shelf(), ten_bands(true, -12.)),
+        ];
+        for (rate, channels) in LAYOUTS {
+            for (what, before, after) in &changes {
+                let shared: Arc<Shared> = Arc::default();
+                shared.set(before);
+                let mut dsp = Dsp::new(tone_at(rate, 50., channels), shared.clone(), gain(0.));
+                // Up to a crest of the tone, where a jump is largest.
+                let mut out: Vec<f32> = dsp.by_ref().take((rate / 2 + rate / 200) as usize * channels as usize).collect();
+                shared.set(after);
+                out.extend(dsp);
+                assert_eq!(out.len(), rate as usize * channels as usize);
+                assert_no_click(&out, rate, channels, what);
+                // It comes to what a song has that began with it.
+                shared.set(after);
+                let whole: Vec<f32> = Dsp::new(tone_at(rate, 50., channels), shared, gain(0.)).collect();
+                let end = out.len() * 9 / 10;
+                let apart = out[end..].iter().zip(&whole[end..]).fold(0f32, |most, (a, b)| most.max((a - b).abs()));
+                assert!(apart < 1e-3, "{what}, {channels} channels at {rate} Hz: {apart} from it");
+            }
+        }
+    }
+
+    #[test]
+    fn two_quick_changes_of_the_effects_do_not_click_and_the_last_one_counts() {
+        for (rate, channels) in LAYOUTS {
+            let shared: Arc<Shared> = Arc::default();
+            shared.set(&ten_bands(false, 9.));
+            let mut dsp = Dsp::new(tone_at(rate, 50., channels), shared.clone(), gain(0.));
+            let mut out: Vec<f32> = dsp.by_ref().take((rate / 4 + rate / 200) as usize * channels as usize).collect();
+            // 10 ms apart, so that each comes while the one before is under way.
+            for effects in [ten_bands(true, 9.), Effects { preamp: -12., ..a_shelf() }, ten_bands(false, 9.)] {
+                shared.set(&effects);
+                out.extend(dsp.by_ref().take(rate as usize / 100 * channels as usize));
+            }
+            out.extend(dsp);
+            assert_no_click(&out, rate, channels, "three changes");
+            // With nothing left to do, every sample is as it came.
+            let song: Vec<f32> = tone_at(rate, 50., channels).collect();
+            let rest = out.len() / 2;
+            assert!(bits(&out[rest..]) == bits(&song[rest..]), "{channels} channels at {rate} Hz");
+        }
+    }
+
+    /// Counts how often each thread asks for room in memory or gives it back,
+    /// which the audio thread is not to do: it may have to wait for that.
+    struct Counting;
+
+    thread_local! {
+        static ASKED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    // Everything is passed on to the system's allocator as it came.
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            ASKED.set(ASKED.get() + 1);
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
+            ASKED.set(ASKED.get() + 1);
+            unsafe { std::alloc::System.dealloc(at, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    #[test]
+    fn a_change_of_the_effects_asks_for_no_room() {
+        let shared: Arc<Shared> = Arc::default();
+        let full = vec![Band::peak(300., 3., 1.); MOST + 1];
+        let mut dsp = Dsp::new(tone(50., 6), shared.clone(), gain(0.));
+        for effects in [ten_bands(true, 9.), Effects { bands: full, ..a_shelf() }, a_shelf(), Effects::default()] {
+            shared.set(&effects);
+            let before = ASKED.get();
+            assert!(before > 0, "it counts");
+            dsp.by_ref().take(RATE as usize / 10 * 6).for_each(drop);
+            assert_eq!(ASKED.get(), before);
+        }
+    }
+
+    #[test]
+    fn a_change_of_volume_does_not_click() {
+        for (rate, channels) in LAYOUTS {
+            let (player, mut heard) = playing_into_the_mixer(rate);
+            player.play(Audio::of(Box::new(tone_at(rate, 50., channels))), 0., 0.);
+            let mut listen = |ms: u32| -> Vec<f32> { heard.by_ref().take((rate / 1_000 * ms) as usize * 2).collect() };
+            let mut out = listen(255);
+            // The second one comes while the first is under way.
+            for (volume, ms) in [(0.2, 10), (0.7, 100), (0., 100), (1., 100)] {
+                player.set_volume(volume);
+                out.extend(listen(ms));
+                if volume == 0. {
+                    assert!(out.iter().rev().take(1_000).all(|x| *x == 0.), "silent at nothing");
+                }
+            }
+            assert_no_click(&out, rate, 2, "the volume");
+            // At full volume again, every sample is as it came.
+            let song = tone_at(rate, 50., channels).skip(out.len() / 2 * channels as usize);
+            let song = fitted(rate, channels, song.take(500 * channels as usize).collect());
+            assert!(bits(&listen(100)[..1_000]) == bits(&song), "{channels} channels at {rate} Hz");
+        }
+    }
+
+    /// Nothing of a song is heard at the volume there was before it, nor of a
+    /// paused one at that from before the pause.
+    #[test]
+    fn a_volume_set_in_silence_is_there_from_the_first_sound() {
+        let song = || audio(48_000, 2, vec![0.5; 4_800 * 2]);
+        let (player, mut heard) = playing_into_the_mixer(48_000);
+        player.set_volume(0.5);
+        player.play(song(), 0., 0.);
+        player.queue(song(), 0.);
+        let (_, first) = from_its_first_sound(heard.by_ref(), 2_400);
+        assert!(first.iter().all(|x| *x == 0.25), "{:?}", &first[..4]);
+        // Turned down in the first song, it is down for all of the next.
+        player.set_volume(0.1);
+        heard.by_ref().take(2_400 * 2).for_each(drop);
+        let second: Vec<f32> = heard.by_ref().take(2_400 * 2).collect();
+        assert!(second.iter().all(|x| *x == 0.05), "{:?}", &second[..4]);
+        player.pause();
+        heard.by_ref().take(1_000).for_each(drop);
+        player.set_volume(0.01);
+        player.resume();
+        let rest: Vec<f32> = heard.take(4_800).collect();
+        assert!(rest.contains(&0.005) && rest.iter().all(|x| *x <= 0.005), "{rest:?}");
     }
 
     #[test]
@@ -2184,7 +2490,7 @@ mod tests {
     fn the_chain_hands_over_sound_in_the_outputs_channels() {
         let player = player(48_000);
         for channels in [1, 2, 6] {
-            let mut chain = player.chain(audio(44_100, channels, noise(channels, 4_410)), 0, 0., 1.);
+            let mut chain = player.chain(audio(44_100, channels, noise(channels, 4_410)), 0, 0.);
             assert_eq!(chain.channels().get(), 2, "{channels} channels, before the first sample");
             assert_eq!(chain.sample_rate().get(), 48_000);
             let mut samples = 0;
@@ -2629,7 +2935,10 @@ mod tests {
 
     #[test]
     fn a_seek_in_mid_frame_keeps_left_and_right_in_a_fade() {
-        let mut faded = Faded::new(sides(), Arc::new(Fade::new()), 0.);
+        let fade = Arc::new(Fade::new());
+        fade.put(0.);
+        fade.set(1., 0.1);
+        let mut faded = Faded::new(sides(), fade);
         assert_eq!(faded.by_ref().take(3).count(), 3);
         faded.try_seek(Duration::from_millis(500)).unwrap();
         // The level moves between frames, never between a frame's two sides.
@@ -2646,10 +2955,10 @@ mod tests {
             let (first, _sound) = rodio::Player::new();
             let (second, _silent) = rodio::Player::new();
             let player = Player::with_decks(first, second, output(rate));
-            assert_a_seek_keeps_the_sides(player.chain(Audio::of(Box::new(sides())), 0, 0., 1.));
+            assert_a_seek_keeps_the_sides(player.chain(Audio::of(Box::new(sides())), 0, 0.));
             // Six channels whose mix is above nothing on the left and below it on the right.
             let surround = (0..2 * RATE).flat_map(|_| [0.5, -0.5, 0.1, 0., 0.2, -0.3]).collect();
-            assert_a_seek_keeps_the_sides(player.chain(audio(RATE, 6, surround), 0, 0., 1.));
+            assert_a_seek_keeps_the_sides(player.chain(audio(RATE, 6, surround), 0, 0.));
         }
     }
 
