@@ -481,8 +481,6 @@ struct Response {
     /// Taken as it comes, as all answers are read with this.
     #[serde(rename = "openSubsonic", default)]
     open_subsonic: serde_json::Value,
-    #[serde(rename = "openSubsonicExtensions")]
-    extensions: Option<Vec<Extension>>,
     #[serde(rename = "searchResult3")]
     search_result3: Option<SearchResult>,
     #[serde(rename = "lyricsList")]
@@ -528,12 +526,6 @@ struct NowPlayingEntry {
     #[serde(default)]
     position_ms: i64,
     playback_rate: Option<f32>,
-}
-
-/// Something OpenSubsonic added that not every such server has.
-#[derive(Deserialize)]
-struct Extension {
-    name: String,
 }
 
 /// What the server knows about an artist from elsewhere (Navidrome asks Last.fm).
