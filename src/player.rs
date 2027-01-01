@@ -147,11 +147,39 @@ impl Shared {
 struct Fade {
     target: AtomicU32,
     seconds: AtomicU32,
+    /// A moment before which the deck is to be silent, in microseconds since
+    /// `made`. Taken by the audio thread, which leaves `NO_NEWS`.
+    start: AtomicU64,
+    made: Instant,
 }
+
+/// What `Fade::start` says apart from a moment: nothing, or not to wait.
+const NO_NEWS: u64 = u64::MAX;
+const AT_ONCE: u64 = 0;
 
 impl Fade {
     fn new() -> Self {
-        Self { target: AtomicU32::new(1f32.to_bits()), seconds: AtomicU32::new(0.1f32.to_bits()) }
+        Self {
+            target: AtomicU32::new(1f32.to_bits()),
+            seconds: AtomicU32::new(0.1f32.to_bits()),
+            start: AtomicU64::new(NO_NEWS),
+            made: Instant::now(),
+        }
+    }
+
+    /// Have the deck's sound begin at this moment, or go on at once.
+    fn start(&self, when: Option<Instant>) {
+        let when = when.map_or(AT_ONCE, |when| when.saturating_duration_since(self.made).as_micros() as u64);
+        self.start.store(when, Ordering::Relaxed);
+    }
+
+    /// How long the deck is to be silent from now on, if that was said anew.
+    fn news(&self) -> Option<Duration> {
+        if self.start.load(Ordering::Relaxed) == NO_NEWS {
+            return None;
+        }
+        let start = Duration::from_micros(self.start.swap(NO_NEWS, Ordering::Relaxed));
+        Some(start.saturating_sub(self.made.elapsed()))
     }
 
     fn set(&self, target: f32, seconds: f32) {
@@ -356,11 +384,22 @@ struct Faded<S> {
     /// How much of the current frame has been given. A seek leaves it as it
     /// is: what comes next is for the channel whose turn it is.
     given: u16,
+    /// How many frames of silence come before the source is read on. The
+    /// output plays what it reads one after the other, so counted in frames
+    /// the sound begins at its moment, however much is read at a time.
+    silent: u64,
 }
 
 impl<S: rodio::Source> Faded<S> {
     fn new(source: S, fade: Arc<Fade>, start_level: f32) -> Self {
-        Self { source, fade, level: start_level, given: 0 }
+        Self { source, fade, level: start_level, given: 0, silent: 0 }
+    }
+
+    fn wait(&mut self, silence: Duration) {
+        self.silent = (silence.as_secs_f64() * self.source.sample_rate().get() as f64).round() as u64;
+        if self.silent > 0 {
+            self.level = 0.;
+        }
     }
 
     /// Move the level towards its target at the deck's pace, by one frame.
@@ -380,11 +419,18 @@ impl<S: rodio::Source> Iterator for Faded<S> {
     fn next(&mut self) -> Option<Self::Item> {
         // Asked first: with a frame's last sample the source may already tell of the next.
         let channels = self.source.channels().get();
-        let sample = self.source.next()?;
-        if self.given == 0 {
+        if self.given == 0 && let Some(silence) = self.fade.news() {
+            self.wait(silence);
+        }
+        let waits = self.silent > 0;
+        let sample = if waits { 0. } else { self.source.next()? };
+        if self.given == 0 && !waits {
             self.step();
         }
         self.given = (self.given + 1) % channels;
+        if waits && self.given == 0 {
+            self.silent -= 1;
+        }
         Some(sample * self.level)
     }
 }
@@ -1157,6 +1203,7 @@ impl Player {
             self.decks[old].fade.set(0., crossfade);
             self.retiring.set(Some((old, Instant::now() + Duration::from_secs_f32(crossfade + 0.1))));
             self.decks[new].player.append(self.chain(audio, new, gain_db, 0.));
+            self.decks[new].fade.start(None);
             self.decks[new].player.play();
             self.active.set(new);
         } else {
@@ -1169,8 +1216,22 @@ impl Player {
             }
             self.deck().fade.set(1., 0.05);
             self.deck().player.append(self.chain(audio, old, gain_db, 1.));
+            self.deck().fade.start(None);
             self.deck().player.play();
         }
+        self.current.set(self.started.get());
+    }
+
+    /// Have a track ready in place of whatever plays, without a sound of it
+    /// before `resume` or `resume_at`. It can be sought in meanwhile.
+    pub fn load(&self, audio: Audio, gain_db: f32) {
+        self.stop();
+        self.pause();
+        if let Ok(mut recent) = self.recent.lock() {
+            recent.samples.clear();
+        }
+        self.deck().fade.set(1., 0.05);
+        self.deck().player.append(self.chain(audio, self.active.get(), gain_db, 1.));
         self.current.set(self.started.get());
     }
 
@@ -1268,8 +1329,20 @@ impl Player {
     pub fn resume(&self) {
         // Only the current deck (and a deck still fading out) has anything to resume.
         for deck in &self.decks {
+            deck.fade.start(None);
             deck.player.play();
         }
+    }
+
+    /// Go on at this very moment, for playing in step with others. The sound
+    /// is exact to the sample as the output reads it; how long that then takes
+    /// to be heard is the output's own. Until the moment the place stands
+    /// still, and `pause` calls it off. One that has passed is now.
+    pub fn resume_at(&self, when: Instant) {
+        let deck = self.deck();
+        deck.fade.set(1., 0.02);
+        deck.fade.start(Some(when));
+        deck.player.play();
     }
 
     pub fn stop(&self) {
@@ -1304,6 +1377,12 @@ impl Player {
     /// arrive. Its place stands still meanwhile, and it goes on by itself.
     pub fn waiting(&self) -> bool {
         self.wait().is_some_and(|wait| wait.waiting())
+    }
+
+    /// Whether enough of the song is here for it to go on from its place
+    /// without a stop. Told also while it is paused, when it waits for nothing.
+    pub fn is_ready(&self) -> bool {
+        self.wait().is_none_or(|wait| wait.ready())
     }
 
     /// Whether all that came of the song has been played, and no more of it
@@ -2709,6 +2788,21 @@ mod tests {
             sound.by_ref().take(frames * 2).collect()
         }
 
+        /// Do something while the output reads on, as another song in place
+        /// of one that is loaded has to wait for it.
+        fn running(&self, does: impl FnOnce()) {
+            let done = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        self.hear(48);
+                    }
+                });
+                does();
+                done.store(true, Ordering::Relaxed);
+            });
+        }
+
         fn report(&self, output: usize, error: rodio::CpalErrorKind) {
             self.outputs.lock().unwrap()[output].1.take(error);
         }
@@ -2807,6 +2901,71 @@ mod tests {
             system.hear(48_000);
             assert_at(&player, 4., 0.05);
         }
+    }
+
+    /// How long it is silent, in seconds, before the first sound.
+    fn silence(heard: &[f32]) -> f32 {
+        heard.iter().position(|sample| *sample != 0.).unwrap_or(heard.len()) as f32 / 2. / 48_000.
+    }
+
+    #[test]
+    fn a_song_made_ready_is_silent_until_it_is_to_sound() {
+        let system = System::default();
+        let player = system.player();
+        let song = || audio(48_000, 2, noise(2, 48_000 * 4));
+        // After one that plays, and after one that is paused.
+        for _ in 0..2 {
+            system.running(|| player.load(song(), 0.));
+            assert_eq!(silence(&system.hear(24_000)), 0.5);
+            assert!(player.position().is_zero() && !player.finished());
+            player.resume();
+            assert!(silence(&system.hear(24_000)) < 0.01);
+            assert_at(&player, 0.5, 0.01);
+        }
+    }
+
+    #[test]
+    fn a_song_starts_at_the_moment_it_is_told() {
+        let system = System::default();
+        let player = system.player();
+        player.load(audio(48_000, 2, noise(2, 48_000 * 4)), 0.);
+        system.hear(480);
+        player.resume_at(Instant::now() + Duration::from_millis(300));
+        // The output reads half a second at once, and the sound has its place in it.
+        let silent = silence(&system.hear(24_000));
+        assert!((0.2..=0.3).contains(&silent), "{silent}");
+        assert_at(&player, 0.5 - silent, 0.01);
+        // Once it plays it goes on as any other.
+        assert_eq!(silence(&system.hear(4_800)), 0.);
+        // A moment that has passed is now.
+        player.pause();
+        system.hear(4_800);
+        player.resume_at(Instant::now() - Duration::from_secs(1));
+        assert!(silence(&system.hear(4_800)) < 0.01);
+    }
+
+    #[test]
+    fn a_start_can_be_called_off() {
+        let system = System::default();
+        let player = system.player();
+        player.load(audio(48_000, 2, noise(2, 48_000 * 4)), 0.);
+        let soon = || Instant::now() + Duration::from_secs(2);
+        // Before the output has read on, and in the silence before the start.
+        for read in [0, 480] {
+            player.resume_at(soon());
+            system.hear(read);
+            player.pause();
+            assert_eq!(silence(&system.hear(4_800)), 0.1);
+            player.resume();
+            assert!(silence(&system.hear(4_800)) < 0.01);
+            player.pause();
+            system.hear(4_800);
+        }
+        // Another song does not wait for what the one before was told.
+        player.resume_at(soon());
+        system.hear(480);
+        system.running(|| player.play(audio(48_000, 2, noise(2, 48_000 * 60)), 0., 0.));
+        assert!(silence(&system.hear(4_800)) < 0.01);
     }
 
     /// As on a phone whose headphones are pulled out: the output is dead by

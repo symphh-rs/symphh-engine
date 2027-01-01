@@ -58,6 +58,10 @@ pub(crate) struct Wait {
     silent: AtomicU64,
     waiting: AtomicBool,
     broken: AtomicBool,
+    /// The number of the last jump, and of the last one from whose place on
+    /// enough has been decoded.
+    jump: AtomicU64,
+    ready: AtomicU64,
 }
 
 impl Wait {
@@ -68,6 +72,12 @@ impl Wait {
     /// Whether the song is silent for now, as the rest has yet to come.
     pub fn waiting(&self) -> bool {
         self.waiting.load(Ordering::Relaxed)
+    }
+
+    /// Whether there is enough to begin with at the place the song is at, or
+    /// all there is. Known also while nobody reads it.
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire) >= self.jump.load(Ordering::Acquire)
     }
 
     /// Whether all that came has been played, and no more will come.
@@ -156,6 +166,7 @@ struct Decoding {
     rest: Option<Piece>,
     /// Decoded and held back.
     held: VecDeque<Piece>,
+    wait: Arc<Wait>,
 }
 
 impl Decoding {
@@ -340,7 +351,7 @@ impl Decoding {
     }
 
     fn run(mut self, made: SyncSender<(u64, Made)>) {
-        let (mut turn, mut ended) = (0, false);
+        let (mut turn, mut ended, mut secs) = (0, false, 0.);
         loop {
             if ended || self.orders.any() {
                 let (jump, go_on) = self.orders.take(ended);
@@ -348,7 +359,7 @@ impl Decoding {
                     return;
                 }
                 if let Some((number, to)) = jump {
-                    (turn, ended) = (number, false);
+                    (turn, ended, secs) = (number, false, 0.);
                     self.jump(to);
                 }
                 continue;
@@ -362,8 +373,12 @@ impl Decoding {
                     if self.song.broken().is_some() { Made::Broken } else { Made::Over }
                 }
             };
+            secs += if let Made::Sound(piece) = &next { piece.secs() } else { TO_BEGIN };
             if made.send((turn, next)).is_err() {
                 return;
+            }
+            if secs >= TO_BEGIN {
+                self.wait.ready.store(turn, Ordering::Release);
             }
         }
     }
@@ -405,6 +420,7 @@ impl Ahead {
         let orders = Arc::<Orders>::default();
         let (sender, made) = sync_channel(PIECES_AHEAD);
         let (opened, says) = sync_channel(1);
+        let wait = Arc::<Wait>::default();
         let mut decoding = Decoding {
             song: song.clone(),
             orders: orders.clone(),
@@ -414,6 +430,7 @@ impl Ahead {
             next: None,
             rest: None,
             held: VecDeque::new(),
+            wait: wait.clone(),
         };
         std::thread::Builder::new().name("decoder".into()).spawn(move || {
             let begun = decoding.begin().map(|()| decoding.decoder.as_ref().and_then(|decoder| decoder.total_duration()));
@@ -461,7 +478,7 @@ impl Ahead {
             waits_for: None,
             to_go_on: TO_GO_ON,
             silence: 0,
-            wait: Arc::default(),
+            wait,
             total,
         })
     }
@@ -577,6 +594,7 @@ impl Source for Ahead {
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         self.turn += 1;
         let turn = self.turn;
+        self.wait.jump.store(turn, Ordering::Release);
         self.orders.tell(|told| told.jump = Some((turn, pos)));
         // The decoder may be there before this thread goes on.
         if cfg!(test) {
@@ -760,6 +778,33 @@ mod tests {
         let rest: Vec<usize> = ahead.map(place).collect();
         assert!(rest.iter().enumerate().all(|(at, place)| heard.len() + 1 + at == *place));
         assert_eq!(heard.len() + 1 + rest.len(), 8 * RATE as usize);
+    }
+
+    #[test]
+    fn it_is_told_when_there_is_enough_to_go_on_with() {
+        let bytes = long_song(8);
+        let (server, song) = begun(&bytes, secs_of(3.), None, None);
+        let mut ahead = Ahead::new(&song).unwrap();
+        let wait = ahead.wait();
+        let becomes_ready = || (0..1_000).any(|_| {
+            std::thread::sleep(Duration::from_millis(2));
+            wait.ready()
+        });
+        assert!(wait.ready(), "it began with a second of it");
+        // Nobody reads on, as with a song that is paused.
+        ahead.try_seek(Duration::from_secs(1)).unwrap();
+        assert!(becomes_ready(), "that place is here");
+        ahead.try_seek(Duration::from_secs(5)).unwrap();
+        assert!(!wait.ready());
+        server.send(Some(bytes[secs_of(3.)..secs_of(5.3)].to_vec())).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!wait.ready(), "less than half a second of it is no start");
+        server.send(Some(bytes[secs_of(5.3)..].to_vec())).unwrap();
+        drop(server);
+        assert!(becomes_ready());
+        // Close to the end less is enough: there is no more.
+        ahead.try_seek(Duration::from_secs_f32(7.8)).unwrap();
+        assert!(becomes_ready());
     }
 
     #[test]
