@@ -3561,7 +3561,7 @@ mod tests {
             }
             // Only for an instant is it quiet there.
             let quiet = sound[1_000..94_600].chunks(48).filter(|part| part.iter().all(|x| x.abs() < 0.07)).count();
-            assert!(quiet <= 4, "{key}: quiet for {quiet} ms");
+            assert!(quiet <= 6, "{key}: quiet for {quiet} ms");
         }
     }
 

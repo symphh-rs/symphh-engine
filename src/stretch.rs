@@ -13,10 +13,10 @@
 //! Plain sound is in the song's own key, and in another one it would be heard
 //! as wrong notes wherever a song begins and ends. So there it is stretched
 //! from the first frame to the last. What the stretcher hears before the one
-//! and after the other is the song mirrored there and upside down: next to
-//! silence it would go down, and a wave that begins at zero so goes on. The
-//! waves of two songs that join do not meet any more then, and both are quiet
-//! for an instant.
+//! and after the other is the song mirrored there: next to silence it would go
+//! down, and a wave that is not at zero just there would click, as it seldom is
+//! where songs join and after a jump. The waves of two songs that join do not
+//! meet any more then, and both are quiet for an instant.
 //!
 //! Stretching moves the parts of a sound against each other, and where they
 //! lay flat under full volume, as in most loud songs, they now stand out by up
@@ -61,8 +61,8 @@ const KEPT: f64 = 0.1;
 /// The most that is read ahead of what is heard, in seconds of the song. It
 /// is what the room for the sound is made for; more would only cost a moment.
 const AHEAD: f64 = 0.5;
-/// The same where a song begins in another key, when all of it is worked out
-/// at once.
+/// The run-up where a song begins in another key, in seconds. It is shorter,
+/// as all of it is worked out at once.
 const SHORT_RUN_UP: f64 = 0.05;
 /// How long a song in another key takes to come up where it begins, and to go
 /// down where it ends, in seconds.
@@ -463,13 +463,13 @@ impl<S: rodio::Source> Raw<S> {
         let end = self.end() as i64;
         out.clear();
         for frame in from..to {
-            let (frame, sign) = match frame {
-                before if mirrored && before < 0 => (-1 - before, -1.),
-                after if mirrored && after >= end => (2 * end - 1 - after, -1.),
-                frame => (frame, 1.),
+            let frame = match frame {
+                before if mirrored && before < 0 => -1 - before,
+                after if mirrored && after >= end => 2 * end - 1 - after,
+                frame => frame,
             };
             out.extend((0..self.channels).map(|channel| {
-                let sample = self.sample(frame, channel) * sign;
+                let sample = self.sample(frame, channel);
                 if sample.is_finite() { sample } else { 0. }
             }));
         }
@@ -1152,12 +1152,14 @@ mod tests {
                     assert!(sound.len().abs_diff(rate as usize * 2) < 8, "{about}: {} frames", sound.len());
                     // From the first frame to the last but for the edges.
                     let edge = rate as usize / 100;
-                    let heard = pitch(&sound[edge..sound.len() - edge], rate);
+                    let sound = &sound[edge..sound.len() - edge];
+                    let heard = pitch(sound, rate);
                     assert!((heard - moved(hz, key)).abs() < hz * 0.003, "{about}: {heard} Hz");
-                    let peaks = peaks(&sound[edge / 2..sound.len() - edge / 2], rate);
-                    let least = peaks.iter().copied().fold(1f32, f32::min);
-                    let most = peaks.iter().copied().fold(0f32, f32::max);
-                    assert!(least > 0.35 * DOWN && most < 0.65 * DOWN, "{about}: from {least} to {most}, {peaks:.2?}");
+                    let peaks = peaks(sound, rate);
+                    // Next to the edges the mirrored sound may be for or against it.
+                    assert!(peaks.iter().all(|peak| (0.2 * DOWN..DOWN).contains(peak)), "{about}: {peaks:.2?}");
+                    let inside = &peaks[4..peaks.len() - 4];
+                    assert!(inside.iter().all(|peak| (peak - 0.5 * DOWN).abs() < 0.05 * DOWN), "{about}: {inside:.2?}");
                     assert_eq!(tempo.place().as_millis(), 2_000, "{about}");
                 }
             }
@@ -1288,6 +1290,26 @@ mod tests {
             assert!(sound.len().abs_diff(RATE as usize * 4) < 16, "after {heard}: {}", sound.len());
             let early = pitch(&left(&sound)[150..3_000], RATE);
             assert!((early - moved(440., 3.)).abs() < 8., "after {heard}: {early} Hz");
+        }
+    }
+
+    /// Where songs join, and after a jump, a wave is seldom at zero.
+    #[test]
+    fn a_wave_that_is_cut_makes_no_click_in_another_key() {
+        for key in [-6., -1., 2., 6.] {
+            for phase in [0., 0.15, 0.25, 0.4] {
+                let sample = |i: usize| 0.5 * (std::f32::consts::TAU * (440. * i as f32 / RATE as f32 + phase)).sin();
+                let song = buffer(RATE, 2, (0..RATE as usize).flat_map(|i| [sample(i); 2]).collect());
+                let (mut stage, _) = in_key(song, 1., key);
+                let mut sounds = vec![left(&stage.by_ref().collect::<Vec<_>>())];
+                stage.try_seek(Duration::from_millis(700)).unwrap();
+                sounds.push(left(&stage.collect::<Vec<_>>()));
+                for (sound, what) in sounds.iter().zip(["whole", "after a jump"]) {
+                    let (edge, step) = (RATE as usize / 20, longest_step(&sound[4_800..9_600]));
+                    let ends = [&sound[..edge], &sound[sound.len() - edge..]].map(longest_step);
+                    assert!(ends.iter().all(|end| *end < step * 1.7), "{key}, {phase}, {what}: {ends:?} to {step}");
+                }
+            }
         }
     }
 
