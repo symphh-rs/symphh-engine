@@ -647,9 +647,13 @@ pub fn fetch_covers(source: &SourceConfig, covers: &[(String, PathBuf)]) -> Resu
     Ok(())
 }
 
-/// How old an unfinished download in the cover cache must be to count as
-/// abandoned. One in progress is minutes old at most.
+/// How old an unfinished file must be to count as abandoned. One in progress
+/// is minutes old at most.
 const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+
+pub(crate) fn is_abandoned(unfinished: &std::fs::Metadata) -> bool {
+    unfinished.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age > ABANDONED_AFTER)
+}
 
 /// Remove from the cover cache what is no longer used: covers, and marks for
 /// missing ones, that `keep` does not name; marks left by earlier versions;
@@ -670,7 +674,7 @@ fn prune_covers_in(dir: &Path, keep: &std::collections::HashSet<PathBuf>) -> usi
         let unused = match path.extension().and_then(|ext| ext.to_str()) {
             // A cover.
             None => !keep.contains(&path),
-            Some("tmp") => meta.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age > ABANDONED_AFTER),
+            Some("tmp") => is_abandoned(&meta),
             Some(NO_COVER_MARK) => !keep.contains(&path.with_extension("")),
             // A mark from before the lookup changed, which nothing reads.
             Some(other) => other.starts_with("none"),
