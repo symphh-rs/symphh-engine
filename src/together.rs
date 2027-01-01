@@ -487,6 +487,10 @@ pub struct Together {
 
     queue: Vec<Entry>,
     at: Option<usize>,
+    /// Goes up whenever one of the two changes.
+    rev: u64,
+    /// Both as the server last sent them: a song that is moved here goes at once.
+    sent_queue: (Vec<Entry>, Option<usize>),
     changed: Ticks,
     shuffled: bool,
     repeat: Repeat,
@@ -552,6 +556,8 @@ impl Together {
             end: None,
             queue: Vec::new(),
             at: None,
+            rev: 0,
+            sent_queue: (Vec::new(), None),
             changed: Ticks::MIN,
             shuffled: false,
             repeat: Repeat::Off,
@@ -612,6 +618,29 @@ impl Together {
 
     pub fn at(&self) -> Option<usize> {
         self.at
+    }
+
+    /// Goes up whenever the queue or the place in it changes.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    /// The place of the song that will follow by itself.
+    pub fn next_up(&self) -> Option<usize> {
+        let at = self.at?;
+        match self.repeat {
+            Repeat::One => Some(at),
+            _ if at + 1 < self.queue.len() => Some(at + 1),
+            Repeat::All => Some(0),
+            Repeat::Off => None,
+        }
+    }
+
+    fn set_queue(&mut self, queue: Vec<Entry>, at: Option<usize>) {
+        if (&self.queue, self.at) != (&queue, at) {
+            (self.queue, self.at) = (queue, at);
+            self.rev += 1;
+        }
     }
 
     /// The entry that is on.
@@ -764,8 +793,9 @@ impl Together {
         let known: HashSet<String> = self.queue.iter().map(|entry| entry.id.clone()).collect();
         let first = !std::mem::replace(&mut self.told_queue, true);
         self.changed = shared.changed;
-        self.queue = shared.entries;
-        self.at = shared.at.filter(|at| *at < self.queue.len());
+        let at = shared.at.filter(|at| *at < shared.entries.len());
+        self.sent_queue = (shared.entries.clone(), at);
+        self.set_queue(shared.entries, at);
         (self.shuffled, self.repeat) = (shared.shuffled, shared.repeat);
         self.grant_wish(shared.reason, &known);
 
@@ -864,6 +894,10 @@ impl Together {
             ask => {
                 match ask {
                     Ask::Pause => self.hushed = None,
+                    Ask::Move { .. } | Ask::Remove(_) => {
+                        let (queue, at) = self.sent_queue.clone();
+                        self.set_queue(queue, at);
+                    }
                     Ask::Add { songs, next } => {
                         let wish = self.wishes.iter().position(|wish| wish.next == next && songs.first() == Some(&wish.song));
                         wish.map(|n| self.wishes.remove(n));
@@ -1166,6 +1200,16 @@ impl Together {
         self.have_them_go_on();
     }
 
+    /// The call is over: be with the others again, whatever they do.
+    pub fn come_back(&mut self) {
+        self.rests = false;
+    }
+
+    /// Whether this member is silent while the others may play.
+    pub fn is_resting(&self) -> bool {
+        self.rests
+    }
+
     pub fn seek(&mut self, to: Duration) {
         match self.entry().filter(|_| self.over) {
             Some(entry) => self.asks.push(Ask::Current(entry.id.clone())),
@@ -1243,18 +1287,32 @@ impl Together {
         (left_out > 0).then_some(left_out)
     }
 
+    // These two are done here at once too, or a row that is let go of would
+    // spring back for as long as the server takes.
+
     /// Move a song to another place in the queue.
     pub fn move_to(&mut self, from: usize, to: usize) {
-        if from != to && to < self.queue.len() {
-            self.asks.extend(self.queue.get(from).map(|entry| Ask::Move { entry: entry.id.clone(), to }));
+        if from == to || from.max(to) >= self.queue.len() {
+            return;
         }
+        let on = self.entry().cloned();
+        let mut queue = self.queue.clone();
+        let moved = queue.remove(from);
+        self.asks.push(Ask::Move { entry: moved.id.clone(), to });
+        queue.insert(to, moved);
+        let at = on.and_then(|on| queue.iter().position(|entry| *entry == on));
+        self.set_queue(queue, at);
     }
 
     /// Take a song out of the queue. The playing one stays.
     pub fn remove(&mut self, place: usize) {
-        if self.at != Some(place) {
-            self.asks.extend(self.queue.get(place).map(|entry| Ask::Remove(entry.id.clone())));
+        if self.at == Some(place) || place >= self.queue.len() {
+            return;
         }
+        let mut queue = self.queue.clone();
+        self.asks.push(Ask::Remove(queue.remove(place).id));
+        let at = self.at.map(|at| if place < at { at - 1 } else { at });
+        self.set_queue(queue, at);
     }
 
     // These two hold here at once, so that they can be pressed again before
@@ -1901,6 +1959,65 @@ mod tests {
         trial.it.previous(false, trial.now(6.2));
         trial.it.previous(true, trial.now(9.5));
         assert_eq!(trial.it.asks()[..], [Ask::Current("b1".into()), Ask::Seek(Duration::ZERO)]);
+    }
+
+    fn ids(trial: &Trial) -> String {
+        trial.it.queue().iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn a_song_that_is_moved_or_taken_out_goes_at_once() {
+        let mut trial = Trial::inside();
+        let rev = trial.it.rev();
+        trial.it.move_to(2, 0);
+        assert_eq!((ids(&trial).as_str(), trial.it.at()), ("c1 a1 b1", Some(1)));
+        assert_ne!(trial.it.rev(), rev);
+        trial.it.move_to(1, 2);
+        assert_eq!((ids(&trial).as_str(), trial.it.at()), ("c1 b1 a1", Some(2)));
+        trial.it.remove(0);
+        assert_eq!((ids(&trial).as_str(), trial.it.at()), ("b1 a1", Some(1)));
+        trial.it.remove(1);
+        assert_eq!(ids(&trial), "b1 a1", "the playing one stays");
+        assert_eq!(
+            trial.it.asks(),
+            [Ask::Move { entry: "c1".into(), to: 0 }, Ask::Move { entry: "a1".into(), to: 2 }, Ask::Remove("c1".into())]
+        );
+        // The server says the same, which changes nothing any more.
+        let rev = trial.it.rev();
+        trial.hear(5., News::Queue(Shared { plays: true, ..queue(Reason::Removed, 5., &["b1", "a1"], 1) }));
+        assert_eq!(trial.it.rev(), rev);
+        assert_eq!(trial.go(5.), Step::Keep);
+        // What it never heard of is taken back.
+        trial.it.move_to(0, 1);
+        trial.hear(6., News::Refused { ask: Ask::Move { entry: "b1".into(), to: 1 }, why: Refusal::Failed("gone".into()) });
+        assert_eq!((ids(&trial).as_str(), trial.it.at()), ("b1 a1", Some(1)));
+        assert_eq!(trial.it.notices(), [Notice::NotDone]);
+    }
+
+    #[test]
+    fn it_is_known_what_comes_next() {
+        let mut trial = Trial::inside();
+        assert_eq!(trial.it.next_up(), Some(1));
+        let mut mode = |changed: f64, at, repeat| {
+            trial.hear(changed, News::Queue(Shared { plays: true, repeat, ..queue(Reason::Mode, changed, &["a1", "b1", "c1"], at) }));
+            trial.it.next_up()
+        };
+        assert_eq!(mode(5., 2, Repeat::Off), None);
+        assert_eq!(mode(6., 2, Repeat::All), Some(0));
+        assert_eq!(mode(7., 1, Repeat::One), Some(1));
+    }
+
+    #[test]
+    fn after_a_call_one_comes_back_without_making_the_others_play() {
+        let mut trial = Trial::inside();
+        trial.it.rest();
+        trial.go(5.);
+        trial.it.asks();
+        trial.hear(6., order(What::Pause, "a1", 6., 15., 6.));
+        trial.hear(6., News::State { state: State::Paused, why: "Pause".into() });
+        trial.it.come_back();
+        assert_eq!(trial.run(6., 8.), [Step::Hold(s(15.))]);
+        assert!(trial.it.asks().is_empty() && !trial.it.is_going());
     }
 
     #[test]
