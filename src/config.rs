@@ -251,6 +251,9 @@ pub struct Playback {
     /// Equaliser, pre-amp, balance and mono.
     pub effects: crate::player::Effects,
     pub levelling: Levelling,
+    /// Level albums as albums only while they play in order, and other songs
+    /// by themselves. Read it with `levelling_for`.
+    pub album_in_order_only: bool,
     /// Decibels added to songs that have ReplayGain data, while levelling.
     pub levelling_preamp: f32,
     /// The decibels songs without the data are played at, while levelling.
@@ -277,6 +280,7 @@ impl Default for Playback {
         Self {
             effects: crate::player::Effects::default(),
             levelling: Levelling::Off,
+            album_in_order_only: false,
             levelling_preamp: 0.,
             unlevelled_gain: 0.,
             crossfade: 0.,
@@ -296,6 +300,8 @@ impl Default for Playback {
 pub struct Levelled {
     pub db: f32,
     pub data: bool,
+    /// What it was levelled by.
+    pub by: Levelling,
 }
 
 impl Playback {
@@ -324,19 +330,36 @@ impl Playback {
         self
     }
 
-    /// The levelling of a song under the current settings.
+    /// What a song is levelled by under the current settings. `in_order` says
+    /// whether it plays as part of its album: not shuffled, and next to a song
+    /// that comes before or after it there.
+    pub fn levelling_for(&self, in_order: bool) -> Levelling {
+        match self.levelling {
+            Levelling::Album if self.album_in_order_only && !in_order => Levelling::Track,
+            levelling => levelling,
+        }
+    }
+
+    /// The levelling of a song that plays in order, see `levelling_in`.
     pub fn levelling_of(&self, track: &Track) -> Levelled {
+        self.levelling_in(track, true)
+    }
+
+    /// The levelling of a song under the current settings, where it plays
+    /// `in_order` or not (see `levelling_for`).
+    pub fn levelling_in(&self, track: &Track, in_order: bool) -> Levelled {
+        let by = self.levelling_for(in_order);
         // Album levelling falls back to the song's own tag, and the other way round.
-        let tag = match self.levelling {
+        let tag = match by {
             Levelling::Album => track.gain_album.or(track.gain_track),
             Levelling::Off | Levelling::Track => track.gain_track.or(track.gain_album),
         };
-        let db = match (self.levelling, tag) {
+        let db = match (by, tag) {
             (Levelling::Off, _) => 0.,
             (_, Some(tag)) => tag.clamp(-18., 12.) + Self::level(self.levelling_preamp),
             (_, None) => Self::level(self.unlevelled_gain),
         };
-        Levelled { db, data: tag.is_some() }
+        Levelled { db, data: tag.is_some(), by }
     }
 }
 
@@ -1560,26 +1583,30 @@ mod tests {
             ..Playback::default()
         };
         let both = tagged(Some(-6.5), Some(-4.0));
-        let of = |playback: Playback, track: &Track| playback.levelling_of(track);
-        assert_eq!(of(playback(Levelling::Off, 3., 0.), &both), Levelled { db: 0., data: true });
-        assert_eq!(of(playback(Levelling::Track, 3., 0.), &both), Levelled { db: -3.5, data: true });
-        assert_eq!(of(playback(Levelling::Album, 3., 0.), &both), Levelled { db: -1.0, data: true });
+        let of = |playback: Playback, track: &Track| {
+            let Levelled { db, data, by } = playback.levelling_of(track);
+            assert_eq!(by, playback.levelling);
+            (db, data)
+        };
+        assert_eq!(of(playback(Levelling::Off, 3., 0.), &both), (0., true));
+        assert_eq!(of(playback(Levelling::Track, 3., 0.), &both), (-3.5, true));
+        assert_eq!(of(playback(Levelling::Album, 3., 0.), &both), (-1.0, true));
         // The other kind stands in for a missing one.
         let album_only = tagged(None, Some(-4.0));
-        assert_eq!(of(playback(Levelling::Track, 0., 0.), &album_only), Levelled { db: -4.0, data: true });
+        assert_eq!(of(playback(Levelling::Track, 0., 0.), &album_only), (-4.0, true));
         let track_only = tagged(Some(-6.5), None);
-        assert_eq!(of(playback(Levelling::Album, 0., 0.), &track_only), Levelled { db: -6.5, data: true });
+        assert_eq!(of(playback(Levelling::Album, 0., 0.), &track_only), (-6.5, true));
         let bare = tagged(None, None);
-        assert_eq!(of(playback(Levelling::Track, 3., -6.), &bare), Levelled { db: -6., data: false });
-        assert_eq!(of(playback(Levelling::Off, 3., -6.), &bare), Levelled { db: 0., data: false });
+        assert_eq!(of(playback(Levelling::Track, 3., -6.), &bare), (-6., false));
+        assert_eq!(of(playback(Levelling::Off, 3., -6.), &bare), (0., false));
         // A tag is kept within -18 to +12, and the pre-amp comes after.
-        assert_eq!(of(playback(Levelling::Track, 0., 0.), &tagged(Some(-30.), None)).db, -18.);
-        assert_eq!(of(playback(Levelling::Track, 3., 0.), &tagged(Some(30.), None)).db, 15.);
+        assert_eq!(of(playback(Levelling::Track, 0., 0.), &tagged(Some(-30.), None)).0, -18.);
+        assert_eq!(of(playback(Levelling::Track, 3., 0.), &tagged(Some(30.), None)).0, 15.);
         // Both levels are read within range.
-        assert_eq!(of(playback(Levelling::Track, 99., 0.), &both).db, -6.5 + 15.);
-        assert_eq!(of(playback(Levelling::Track, f32::NAN, 0.), &both).db, -6.5);
-        assert_eq!(of(playback(Levelling::Track, 0., -99.), &bare).db, -15.);
-        assert_eq!(of(playback(Levelling::Track, 0., f32::NAN), &bare).db, 0.);
+        assert_eq!(of(playback(Levelling::Track, 99., 0.), &both).0, -6.5 + 15.);
+        assert_eq!(of(playback(Levelling::Track, f32::NAN, 0.), &both).0, -6.5);
+        assert_eq!(of(playback(Levelling::Track, 0., -99.), &bare).0, -15.);
+        assert_eq!(of(playback(Levelling::Track, 0., f32::NAN), &bare).0, 0.);
     }
 
     #[test]
@@ -1591,7 +1618,31 @@ mod tests {
         assert_eq!(playback.effects.resampling, crate::resample::Resampling::default());
         assert_eq!(playback.effects.surround, crate::channels::Surround::default());
         assert_eq!((playback.effects.width, playback.effects.bass, playback.effects.treble), (1., 0., 0.));
-        assert!(playback.keep_pitch);
+        assert!(playback.keep_pitch && !playback.album_in_order_only);
+    }
+
+    #[test]
+    fn albums_out_of_order_can_be_levelled_song_by_song() {
+        let track = tagged(Some(-6.5), Some(-4.0));
+        let playback = |levelling, album_in_order_only| Playback { levelling, album_in_order_only, ..Playback::default() };
+        // Switched off, and for the other modes, the order does not count.
+        for (levelling, switched) in
+            [(Levelling::Album, false), (Levelling::Track, true), (Levelling::Off, true), (Levelling::Off, false)]
+        {
+            let playback = playback(levelling, switched);
+            assert_eq!(playback.levelling_in(&track, false), playback.levelling_of(&track));
+            assert_eq!([true, false].map(|in_order| playback.levelling_for(in_order)), [levelling; 2]);
+        }
+        let playback = playback(Levelling::Album, true);
+        assert_eq!(playback.levelling_in(&track, true), Levelled { db: -4., data: true, by: Levelling::Album });
+        assert_eq!(playback.levelling_in(&track, false), Levelled { db: -6.5, data: true, by: Levelling::Track });
+        // The album's data still stands in for a song that has none of its own.
+        assert_eq!(playback.levelling_in(&tagged(None, Some(-4.)), false).db, -4.);
+        // It is saved with the others, and goes with them in a reset.
+        let text = serde_json::to_string(&Settings { playback: playback.clone(), ..Settings::default() }).unwrap();
+        assert!(text.contains(r#""album_in_order_only":true"#), "{text}");
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap().playback, playback);
+        assert!(!playback.reset(None).0.album_in_order_only);
     }
 
     #[test]

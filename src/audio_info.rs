@@ -52,7 +52,7 @@ pub struct Report {
 pub struct Facts<'a> {
     pub track: &'a Track,
     pub playback: &'a Playback,
-    /// The sounding song's levelling under these settings.
+    /// The sounding song's levelling under these settings, as it plays.
     pub levelled: Levelled,
     /// 0.0..=1.0 as heard: 0.0 when muted.
     pub volume: f32,
@@ -104,7 +104,7 @@ pub fn report(facts: &Facts) -> Report {
     let song_channels = snapshot.song.map(|(_, channels)| channels);
     let bit_depth = track.bit_depth.filter(|bits| *bits > 0);
 
-    let gain = if playback.levelling == Levelling::Off { 0. } else { levelled.db };
+    let gain = if levelled.by == Levelling::Off { 0. } else { levelled.db };
     // On with no band running a filter, it changes nothing.
     let equalising = !effects.running(song_rate).is_empty();
     // The treble is above what a song at a low rate holds.
@@ -187,7 +187,7 @@ pub fn report(facts: &Facts) -> Report {
         dim: false,
     };
 
-    let levelling = match playback.levelling {
+    let levelling = match levelled.by {
         Levelling::Off => OFF.into(),
         mode => {
             let mode = if mode == Levelling::Album { "Album" } else { "Track" };
@@ -540,7 +540,7 @@ mod tests {
         Case {
             track,
             playback,
-            levelled: Levelled { db: -6.5, data: true },
+            levelled: Levelled { db: -6.5, data: true, by: Levelling::Track },
             volume: 0.8,
             snapshot: Snapshot { song: Some((44_100, 2)), held_db: 0., can_keep_pitch: true, output },
             converted: None,
@@ -554,7 +554,7 @@ mod tests {
         case.track.sample_rate = Some(48_000);
         case.snapshot.song = Some((48_000, 2));
         case.playback = Playback::default();
-        case.levelled = Levelled { db: 0., data: false };
+        case.levelled = Levelled { db: 0., data: false, by: Levelling::Off };
         case.volume = 1.;
         case
     }
@@ -620,17 +620,19 @@ mod tests {
     #[test]
     fn each_line_follows_its_setting() {
         let mut case = base();
-        case.levelled = Levelled { db: -6., data: false };
+        case.levelled = Levelled { db: -6., data: false, by: Levelling::Track };
         assert_eq!(says(&case.report().stages[1], "Levelling"), lit("Track · no data · −6.0 dB"));
+        // It names what is done, which for an album out of order need not be what is set.
         case.playback.levelling = Levelling::Album;
-        case.levelled = Levelled { db: 3., data: true };
+        case.levelled = Levelled { db: -5., data: true, by: Levelling::Track };
+        assert_eq!(says(&case.report().stages[1], "Levelling"), lit("Track · −5.0 dB"));
+        case.levelled = Levelled { db: 3., data: true, by: Levelling::Album };
         assert_eq!(says(&case.report().stages[1], "Levelling"), lit("Album · +3.0 dB"));
         // A gain of nothing changes nothing, and has no sign.
-        case.levelled = Levelled { db: 0., data: true };
+        case.levelled.db = 0.;
         assert_eq!(says(&case.report().stages[1], "Levelling"), dim("Album · 0.0 dB"));
         assert!(!case.report().changed.contains(&"levelling"));
-        case.playback.levelling = Levelling::Off;
-        case.levelled = Levelled { db: 0., data: true };
+        case.levelled.by = Levelling::Off;
         assert_eq!(says(&case.report().stages[1], "Levelling"), dim("Off"));
         assert!(!case.report().changed.contains(&"levelling"));
 
