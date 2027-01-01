@@ -9,7 +9,7 @@ use crate::equaliser::Band;
 use crate::player::{EQ_PRESETS, Snapshot, band_runs};
 use crate::resample::Quality;
 use crate::sources::{Arrived, Codec};
-use crate::stretch::TURNED_DOWN;
+use crate::stretch::{TURNED_DOWN, key_at};
 
 /// What the Processing and Volume stages work in.
 const FLOAT: &str = "32-bit float";
@@ -121,6 +121,12 @@ pub fn report(facts: &Facts) -> Report {
     let width = effects.width != 1. && sides && !mono;
     let feeding = effects.crossfeed != Crossfeed::Off && sides && !mono && effects.width != 0.;
     let speed = playback.speed != 1.;
+    // At a very high or low speed it is not moved as far as it is set to.
+    let semitones = match playback.keep_pitch && snapshot.can_keep_pitch {
+        true => key_at(playback.speed, playback.semitones),
+        false => playback.semitones,
+    };
+    let key = semitones != 0. && snapshot.can_keep_pitch;
     let resampling = song_rate.is_some_and(|rate| rate != output.rate);
     // What sympHH does to bring the song's channels to the output's. A song
     // passed on channel for channel, or to the front pair, is not changed.
@@ -143,6 +149,7 @@ pub fn report(facts: &Facts) -> Report {
         (balance, "balance"),
         (mono, "mono"),
         (speed, "speed"),
+        (key, "key"),
         (resampling, "resampler"),
         (mixing, "channels"),
         (quieter, "volume"),
@@ -261,6 +268,19 @@ pub fn report(facts: &Facts) -> Report {
                 name: "Balance, mono, speed",
                 value: if others.is_empty() { OFF.into() } else { others.join(DOT) },
                 dim: !(balance || mono || speed),
+            }),
+            // Only there when it is set, too.
+            (playback.semitones != 0.).then(|| {
+                let moved = crate::words::semitones(semitones);
+                let value = if !snapshot.can_keep_pitch {
+                    format!("{moved}{DOT}not possible with this output")
+                } else if speed && playback.keep_pitch {
+                    // The line above says it of both.
+                    moved
+                } else {
+                    format!("{moved}, −{TURNED_DOWN} dB")
+                };
+                Line { name: "Key", value, dim: !key }
             }),
             Some(Line { name: "Channels", value: channels, dim: !mixing }),
             Some(Line { name: "Limiter", value: limiter, dim: !limiting }),
@@ -666,6 +686,27 @@ mod tests {
         assert_eq!(says(&case.report().stages[1], "Balance, mono, speed"), lit("Mono · 1.25×, pitch moves"));
         case.snapshot.can_keep_pitch = true;
         assert!(!report.changed.contains(&"balance"));
+
+        let mut case = base();
+        assert!(case.report().stages[1].lines.iter().all(|line| line.name != "Key"));
+        case.playback.semitones = -2.;
+        assert_eq!(says(&case.report().stages[1], "Key"), lit("−2 semitones, −3 dB"));
+        assert!(case.report().changed.contains(&"key") && !case.report().changed.contains(&"speed"));
+        // Both take the sound down by 3 dB, and together no more than that.
+        case.playback.speed = 1.25;
+        assert_eq!(says(&case.report().stages[1], "Balance, mono, speed"), lit("1.25×, pitch kept, −3 dB"));
+        assert_eq!(says(&case.report().stages[1], "Key"), lit("−2 semitones"));
+        case.playback.speed = 3.5;
+        case.playback.semitones = -6.;
+        assert_eq!(says(&case.report().stages[1], "Key"), lit("−2 semitones"), "as far as it goes");
+        case.playback.speed = 4.;
+        assert_eq!(says(&case.report().stages[1], "Key"), dim("Normal"));
+        case.playback.keep_pitch = false;
+        case.playback.semitones = -2.;
+        assert_eq!(says(&case.report().stages[1], "Key"), lit("−2 semitones, −3 dB"));
+        case.snapshot.can_keep_pitch = false;
+        assert_eq!(says(&case.report().stages[1], "Key"), dim("−2 semitones · not possible with this output"));
+        assert!(!case.report().changed.contains(&"key"));
 
         let mut case = base();
         case.playback.effects.balance = -0.3;

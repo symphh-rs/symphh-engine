@@ -1,4 +1,4 @@
-//! Playing a song faster or slower at its own pitch.
+//! Playing a song faster or slower at its own pitch, and in another key.
 //!
 //! The stretching itself is done by the `timestretch` crate. What is here
 //! feeds it, and keeps two things it does not: the exact place in the song,
@@ -9,6 +9,14 @@
 //! it. The two are first shifted by a few milliseconds so that their waves
 //! agree, or they would cancel each other out on the way. At 1.0 the sound
 //! passes through as it is.
+//!
+//! Plain sound is in the song's own key, and in another one it would be heard
+//! as wrong notes wherever a song begins and ends. So there it is stretched
+//! from the first frame to the last. What the stretcher hears before the one
+//! and after the other is the song mirrored there and upside down: next to
+//! silence it would go down, and a wave that begins at zero so goes on. The
+//! waves of two songs that join do not meet any more then, and both are quiet
+//! for an instant.
 //!
 //! Stretching moves the parts of a sound against each other, and where they
 //! lay flat under full volume, as in most loud songs, they now stand out by up
@@ -53,6 +61,12 @@ const KEPT: f64 = 0.1;
 /// The most that is read ahead of what is heard, in seconds of the song. It
 /// is what the room for the sound is made for; more would only cost a moment.
 const AHEAD: f64 = 0.5;
+/// The same where a song begins in another key, when all of it is worked out
+/// at once.
+const SHORT_RUN_UP: f64 = 0.05;
+/// How long a song in another key takes to come up where it begins, and to go
+/// down where it ends, in seconds.
+const EDGE: f64 = 0.003;
 /// Frames of stretched sound made at a time.
 const BLOCK: usize = 256;
 /// How many frames are promised to be alike while stretching. rodio takes up a
@@ -64,7 +78,30 @@ const SPAN: usize = 1024;
 pub const TURNED_DOWN: f32 = 3.;
 const GLIDE: f32 = 0.05;
 
-/// Whether sound of this rate and these channels can keep its pitch.
+/// How far the key can be moved, up or down, in semitones.
+pub const KEY_MOST: f32 = 6.;
+
+/// A key as it can be set: in half semitones, and none that is out of range.
+/// What is not a number is the song's own.
+pub fn tidy_key(semitones: f32) -> f32 {
+    // Added to 0 so that there is no -0.
+    if semitones.is_nan() { 0. } else { (semitones.clamp(-KEY_MOST, KEY_MOST) * 2.).round() / 2. + 0. }
+}
+
+/// How far the key is really moved at this speed, where it is set to so many
+/// semitones. The stretcher goes down no further than two octaves, where a
+/// higher speed counts as well, and sounds wrong where it has to make a song
+/// more than five times as long, which a higher key counts for. So all of it
+/// is there from 0.29 to 2.8 times the speed, and at four times only the keys
+/// above a song's own.
+pub fn key_at(speed: f32, semitones: f32) -> f32 {
+    let down = ((speed / FASTEST).log2() * 24.).ceil() / 2.;
+    let up = ((speed * 5.).log2() * 24.).floor() / 2.;
+    tidy_key(tidy_key(semitones).clamp(down.min(0.), up.max(0.)))
+}
+
+/// Whether sound of this rate and these channels can keep its pitch at another
+/// speed, and change its key.
 pub fn can_keep(rate: u32, channels: u16) -> bool {
     (32_000..=192_000).contains(&rate) && (1..=2).contains(&channels)
 }
@@ -74,8 +111,9 @@ pub fn can_keep(rate: u32, channels: u16) -> bool {
 pub struct Tempo {
     rate: u32,
     channels: u16,
-    /// The speed asked for, as bits.
+    /// The speed and the key asked for, as bits.
     speed: AtomicU32,
+    key: AtomicU32,
     /// How far into the song the sound is, in nanoseconds.
     place: AtomicU64,
     /// The stretcher, from when it is first needed until the stage takes it.
@@ -85,41 +123,50 @@ pub struct Tempo {
 }
 
 impl Tempo {
-    /// For a song made ready in this rate and these channels, at this speed.
-    pub fn new(rate: u32, channels: u16, speed: f32) -> Self {
+    /// For a song made ready in this rate and these channels, at this speed
+    /// and so many semitones from its own key.
+    pub fn new(rate: u32, channels: u16, speed: f32, key: f32) -> Self {
         let tempo = Self {
             rate,
             channels,
             speed: AtomicU32::new(1f32.to_bits()),
+            key: AtomicU32::new(0f32.to_bits()),
             place: AtomicU64::new(0),
             ready: Mutex::new(None),
             made: AtomicBool::new(false),
         };
-        tempo.set_speed(speed);
+        tempo.set(speed, key);
         tempo
     }
 
-    /// Change the speed. It stays at 1.0 for a song that cannot be stretched.
-    /// Not for the audio thread, as it may take milliseconds.
-    pub fn set_speed(&self, speed: f32) {
+    /// Change the speed and the key. A song that cannot be stretched stays as
+    /// it is. Not for the audio thread, as it may take milliseconds.
+    pub fn set(&self, speed: f32, key: f32) {
+        let can = can_keep(self.rate, self.channels);
         // A slider's steps do not always add up to 1.0 exactly.
-        let normal = (speed - 1.).abs() < 0.001 || !can_keep(self.rate, self.channels);
+        let normal = (speed - 1.).abs() < 0.001 || !can;
         let speed = if normal { 1. } else { speed.clamp(SLOWEST, FASTEST) };
-        if speed != 1. && !self.made.swap(true, Ordering::Relaxed) {
-            match Stretcher::new(self.rate, self.channels, speed) {
+        let key = if can { key_at(speed, key) } else { 0. };
+        if (speed != 1. || key != 0.) && !self.made.swap(true, Ordering::Relaxed) {
+            match Stretcher::new(self.rate, self.channels, speed, key) {
                 Ok(stretcher) => {
                     if let Ok(mut ready) = self.ready.lock() {
                         *ready = Some(Box::new(stretcher));
                     }
                 }
-                Err(error) => log::warn!("Cannot change the speed: {error}"),
+                Err(error) => log::warn!("Cannot change the speed or the key: {error}"),
             }
         }
         self.speed.store(speed.to_bits(), Ordering::Relaxed);
+        self.key.store(key.to_bits(), Ordering::Relaxed);
     }
 
     fn speed(&self) -> f32 {
         f32::from_bits(self.speed.load(Ordering::Relaxed))
+    }
+
+    fn key(&self) -> f32 {
+        f32::from_bits(self.key.load(Ordering::Relaxed))
     }
 
     /// How far into the song the sound is that was last given to the output.
@@ -132,20 +179,24 @@ impl Tempo {
 struct Stretcher {
     session: StreamSession,
     channels: usize,
-    /// The speed it was last told, and a count of what it was told, as it
-    /// wants a number for each.
+    /// The speed and the key it was last told, and a count of what it was
+    /// told, as it wants a number for each.
     speed: f32,
+    key: f32,
     told: u64,
-    /// The speed it started at, and those since: from which frame it made on.
-    /// Only the last matter, see `position`.
-    first_speed: f64,
-    speeds: VecDeque<(i64, f64)>,
-    /// How many frames it has made since it started.
-    made: i64,
+    /// What the key makes of a frequency. It stretches a song by that much
+    /// more, and then plays it that much faster.
+    pitch: f64,
+    /// How far it got in the song with each frame it stretched, at first and
+    /// since: from which frame on. Only the last matter, see `position`.
+    first_pace: f64,
+    paces: VecDeque<(f64, f64)>,
+    /// How many frames it has stretched since it started.
+    made: f64,
     /// Half its window, in frames.
-    half: i64,
+    half: f64,
     /// The song's frame that is its first. Below zero where the run-up begins
-    /// before the song does: it hears silence there.
+    /// before the song does: see `Raw::copy` for what it hears there.
     origin: i64,
     /// How many frames it hears before its sound is used.
     run_up: f64,
@@ -157,14 +208,14 @@ struct Stretcher {
 }
 
 impl Stretcher {
-    fn new(rate: u32, channels: u16, speed: f32) -> Result<Self, SessionError> {
+    fn new(rate: u32, channels: u16, speed: f32, key: f32) -> Result<Self, SessionError> {
         let config = SessionConfig {
             source_sample_rate: rate,
             output_sample_rate: rate,
             channels: channels as usize,
             backend: Backend::Portable,
             source_access: SourceAccess::Seekable,
-            parameters: parameters(speed)?,
+            parameters: parameters(speed, key)?,
             max_inflight_frames: 65_536,
             ..SessionConfig::default()
         };
@@ -174,12 +225,14 @@ impl Stretcher {
             session,
             channels: channels as usize,
             speed,
+            key,
             told: 0,
-            first_speed: speed as f64,
-            speeds: VecDeque::with_capacity(64),
-            made: 0,
+            pitch: 1.,
+            first_pace: speed as f64,
+            paces: VecDeque::with_capacity(64),
+            made: 0.,
             // As `timestretch` has it.
-            half: if rate < 64_000 { 2048 } else { 4096 },
+            half: if rate < 64_000 { 2048. } else { 4096. },
             origin: 0,
             run_up: 0.,
             opening: Vec::with_capacity(opens * channels as usize),
@@ -188,21 +241,24 @@ impl Stretcher {
         })
     }
 
-    fn set_speed(&mut self, speed: f32) -> Result<(), SessionError> {
-        if speed != self.speed {
+    fn set(&mut self, speed: f32, key: f32) -> Result<(), SessionError> {
+        if speed != self.speed || key != self.key {
             self.told += 1;
-            self.session.schedule(self.told, 0, parameters(speed)?)?;
-            self.speed = speed;
-            if self.made == 0 {
-                self.first_speed = speed as f64;
+            let parameters = parameters(speed, key)?;
+            self.pitch = parameters.pitch.get();
+            let pace = speed as f64 / self.pitch;
+            self.session.schedule(self.told, 0, parameters)?;
+            (self.speed, self.key) = (speed, key);
+            if self.made == 0. {
+                self.first_pace = pace;
             }
             // Of those that are older than half a window, the last one counts.
             let past = self.made - self.half;
-            while self.speeds.len() > 1 && self.speeds[1].0 <= past {
-                self.speeds.pop_front();
+            while self.paces.len() > 1 && self.paces[1].0 <= past {
+                self.paces.pop_front();
             }
-            self.speeds.pop_back_if(|(from, _)| *from == self.made);
-            self.speeds.push_back((self.made, speed as f64));
+            self.paces.pop_back_if(|(from, _)| *from == self.made);
+            self.paces.push_back((self.made, pace));
         }
         Ok(())
     }
@@ -215,11 +271,13 @@ impl Stretcher {
     /// How far into what it hears its sound is.
     ///
     /// The session tells the place its window has come to, less what lies
-    /// between that and the sound at the speed it started at. But a frame
-    /// leaves the window half its length after it was reached, so a new speed
-    /// is heard that much later, and from then on the distance is another.
+    /// between that and the sound at the speed and in the key it started in.
+    /// But a frame leaves the window half its length after it was reached, so
+    /// a new speed is heard that much later, and from then on the distance is
+    /// another. So it is after a change of key, as that changes the pace.
     fn position(&self) -> f64 {
-        let more = self.lately().map(|(frames, speed)| frames * (speed - self.first_speed)).sum::<f64>();
+        let first = self.first_pace * self.pitch;
+        let more = self.lately().map(|(frames, speed)| frames * (speed - first)).sum::<f64>();
         self.session.position() - more
     }
 
@@ -227,14 +285,14 @@ impl Stretcher {
     /// from here, and for how many frames each. After them it is the present one.
     fn lately(&self) -> impl Iterator<Item = (f64, f64)> {
         let mut from = self.made - self.half;
-        let before = std::iter::once((i64::MIN, self.first_speed));
-        let starts = before.chain(self.speeds.iter().copied());
-        let ends = self.speeds.iter().map(|(from, _)| *from).chain([self.made]);
-        starts.zip(ends).filter_map(move |((_, speed), end)| {
+        let before = std::iter::once((f64::NEG_INFINITY, self.first_pace));
+        let starts = before.chain(self.paces.iter().copied());
+        let ends = self.paces.iter().map(|(from, _)| *from).chain([self.made]);
+        starts.zip(ends).filter_map(move |((_, pace), end)| {
             let frames = end - from;
-            (frames > 0).then(|| {
+            (frames > 0.).then(|| {
                 from = end;
-                (frames as f64, speed)
+                (frames / self.pitch, pace * self.pitch)
             })
         })
     }
@@ -264,8 +322,8 @@ impl Stretcher {
         self.run_up = run_up as f64;
         // What was told before the jump may be gone with it.
         self.speed = f32::NAN;
-        self.speeds.clear();
-        self.made = 0;
+        self.paces.clear();
+        self.made = 0.;
         self.opening.clear();
         Ok(())
     }
@@ -275,10 +333,7 @@ impl Stretcher {
     fn prepare(&mut self, share: f64, raw: &mut Raw<impl rodio::Source>) -> Result<(), SessionError> {
         let run_up = self.run_up / self.speed as f64;
         let due = share * (run_up + self.opens as f64);
-        let mut unheard = [0.; 2];
-        while self.position() < self.run_up * (due / run_up).min(1.) {
-            self.make(&mut unheard[..self.channels], raw)?;
-        }
+        self.run_to(self.run_up * (due / run_up).min(1.), raw)?;
         let (made, due) = (self.opening.len(), (due - run_up).round().max(0.) as usize * self.channels);
         if due > made {
             let mut opening = std::mem::take(&mut self.opening);
@@ -286,6 +341,15 @@ impl Stretcher {
             let result = self.make(&mut opening[made..], raw);
             self.opening = opening;
             result?;
+        }
+        Ok(())
+    }
+
+    /// Go on without being heard until it is so far into what it hears.
+    fn run_to(&mut self, to: f64, raw: &mut Raw<impl rodio::Source>) -> Result<(), SessionError> {
+        let mut unheard = [0.; 2];
+        while self.position() < to {
+            self.make(&mut unheard[..self.channels], raw)?;
         }
         Ok(())
     }
@@ -298,14 +362,14 @@ impl Stretcher {
                 let stamp = self.session.read_output(&mut out[made..])?;
                 self.session.acknowledge(stamp.consumed(stamp.frames)?)?;
                 made += stamp.frames * self.channels;
-                self.made += stamp.frames as i64;
+                self.made += stamp.frames as f64 * self.pitch;
                 continue;
             }
             match self.session.advance(1).status {
                 ProcessStatus::NeedSource => {
                     let request = self.session.source_request().ok_or(SessionError::InvalidState)?;
                     let from = self.origin + request.start_frame as i64;
-                    raw.copy(from, request.frames, &mut self.input);
+                    raw.copy(from, request.frames, self.key != 0., &mut self.input);
                     self.session.supply(request, &self.input)?;
                 }
                 ProcessStatus::Priming | ProcessStatus::Progress => {}
@@ -317,12 +381,19 @@ impl Stretcher {
     }
 }
 
-/// The song at this speed and at its own pitch.
-fn parameters(speed: f32) -> Result<Parameters, SessionError> {
+/// The song at this speed, and so many semitones from its own key. The crate
+/// does not meet both to the last digit. At another speed it is the speed that
+/// is a little off, as a wrong pitch is heard sooner. In another key alone it is
+/// the pitch, by a thirtieth of a semitone at most, and the song stays as long
+/// as it is.
+fn parameters(speed: f32, key: f32) -> Result<Parameters, SessionError> {
     Ok(Parameters {
         tempo: TempoRate::new(speed as f64)?,
-        pitch: PitchRatio::UNITY,
-        constraint: RatioConstraint::PreservePitch,
+        pitch: PitchRatio::from_semitones(key as f64)?,
+        constraint: match speed == 1. && key != 0. {
+            true => RatioConstraint::PreserveDuration,
+            false => RatioConstraint::PreservePitch,
+        },
     })
 }
 
@@ -384,14 +455,21 @@ impl<S: rodio::Source> Raw<S> {
     }
 
     /// Put `frames` from `from` on into `out`, for the stretcher: it refuses
-    /// what is not a number.
-    fn copy(&mut self, from: i64, frames: usize, out: &mut Vec<f32>) {
+    /// what is not a number. Before its beginning and after its end the song is
+    /// silence, or `mirrored` there.
+    fn copy(&mut self, from: i64, frames: usize, mirrored: bool, out: &mut Vec<f32>) {
         let to = from + frames as i64;
-        self.read_to(to.max(0) as u64);
+        self.read_to(if mirrored { to.max(-from) } else { to.max(0) } as u64);
+        let end = self.end() as i64;
         out.clear();
         for frame in from..to {
+            let (frame, sign) = match frame {
+                before if mirrored && before < 0 => (-1 - before, -1.),
+                after if mirrored && after >= end => (2 * end - 1 - after, -1.),
+                frame => (frame, 1.),
+            };
             out.extend((0..self.channels).map(|channel| {
-                let sample = self.sample(frame, channel);
+                let sample = self.sample(frame, channel) * sign;
                 if sample.is_finite() { sample } else { 0. }
             }));
         }
@@ -428,7 +506,7 @@ fn best_shift(still: &[f32], moving: &[f32], rate: f64) -> usize {
     best.fold(middle, |best, other| if other.1 > best.1 { other } else { best }).0
 }
 
-/// A source played at the speed its `Tempo` asks for, at its own pitch. It
+/// A source played at the speed its `Tempo` asks for, and in that key. It
 /// comes after `Fit`, as `timestretch` takes no more than two channels, and
 /// before the limiter, which catches what it makes louder.
 pub(crate) struct Stretch<S> {
@@ -501,15 +579,22 @@ impl<S: rodio::Source> Stretch<S> {
     fn fill(&mut self) -> bool {
         // Zero, but for a seek that came in the middle of a frame.
         self.given %= self.raw.channels;
-        let speed = self.tempo.speed();
-        if speed == 1. {
+        let (speed, key) = (self.tempo.speed(), self.tempo.key());
+        let plain = speed == 1. && key == 0.;
+        if plain {
             self.joins = None;
         }
-        if (self.stretching || speed != 1.) && let Some(mut stretcher) = self.take_stretcher() {
-            let made = if self.stretching { self.stretch(&mut stretcher, speed) } else { self.approach(&mut stretcher, speed) };
+        if (self.stretching || !plain) && let Some(mut stretcher) = self.take_stretcher() {
+            let made = if self.stretching {
+                self.stretch(&mut stretcher, speed, key)
+            } else if key != 0. && self.at == 0. {
+                self.begin(&mut stretcher, speed, key)
+            } else {
+                self.approach(&mut stretcher, speed, key)
+            };
             match made {
                 Ok(()) => self.stretcher = Some(stretcher),
-                // The song goes on at its own speed.
+                // The song goes on as it is.
                 Err(error) => {
                     log::warn!("Cannot stretch the sound: {error}");
                     self.block.clear();
@@ -522,17 +607,17 @@ impl<S: rodio::Source> Stretch<S> {
         if self.block.is_empty() && !self.plain() {
             return false;
         }
-        self.turn_down(speed);
+        self.turn_down(plain);
         self.raw.forget((self.at as u64).saturating_sub(self.frames(KEPT) as u64));
         true
     }
 
-    /// Bring the block in hand to the level that goes with this speed.
-    fn turn_down(&mut self, speed: f32) {
+    /// Bring the block in hand to the level of plain sound, or of stretched.
+    fn turn_down(&mut self, plain: bool) {
         let down = 10f32.powf(-TURNED_DOWN / 20.);
-        let goal = if speed == 1. { 1. } else { down };
+        let goal = if plain { 1. } else { down };
         let step = (1. - down) / (GLIDE * self.rate as f32);
-        // A song starts at its level; only a change of speed glides.
+        // A song starts at its level; only a change on the way glides.
         let gain = self.gain.get_or_insert(goal);
         if *gain == 1. && goal == 1. {
             return;
@@ -558,9 +643,27 @@ impl<S: rodio::Source> Stretch<S> {
         true
     }
 
+    /// Begin in another key with the first frame, from a song's beginning or
+    /// from where a jump went.
+    fn begin(&mut self, stretcher: &mut Stretcher, speed: f32, key: f32) -> Result<(), SessionError> {
+        if !self.raw.read_to(1) {
+            return Ok(());
+        }
+        stretcher.start(0, self.frames(SHORT_RUN_UP))?;
+        stretcher.set(speed, key)?;
+        stretcher.run_to(stretcher.run_up, &mut self.raw)?;
+        self.stretching = true;
+        self.stretch(stretcher, speed, key)?;
+        let (edge, channels) = (self.frames(EDGE).min(BLOCK) as f32, self.raw.channels);
+        for (i, frame) in self.block.chunks_mut(channels).enumerate() {
+            frame.iter_mut().for_each(|sample| *sample *= (i as f32 / edge).min(1.));
+        }
+        Ok(())
+    }
+
     /// Get ready to pass into stretched sound, and do so when it is time.
     /// Until then no sound is made here.
-    fn approach(&mut self, stretcher: &mut Stretcher, speed: f32) -> Result<(), SessionError> {
+    fn approach(&mut self, stretcher: &mut Stretcher, speed: f32, key: f32) -> Result<(), SessionError> {
         let (at, wait) = (self.at as u64, self.frames(PLAIN_FIRST) as u64);
         // Room to pass into it, and out of it again.
         let room = (3. * self.frames(BLEND) as f64 * speed.max(1.) as f64) as u64;
@@ -574,7 +677,7 @@ impl<S: rodio::Source> Stretch<S> {
                 *self.joins.insert(at + wait)
             }
         };
-        stretcher.set_speed(speed)?;
+        stretcher.set(speed, key)?;
         stretcher.prepare(1. - (joins - at) as f64 / wait as f64, &mut self.raw)?;
         if at == joins {
             self.joins = None;
@@ -602,10 +705,10 @@ impl<S: rodio::Source> Stretch<S> {
     }
 
     /// Make a block of stretched sound, or pass out of it.
-    fn stretch(&mut self, stretcher: &mut Stretcher, speed: f32) -> Result<(), SessionError> {
-        stretcher.set_speed(speed)?;
+    fn stretch(&mut self, stretcher: &mut Stretcher, speed: f32, key: f32) -> Result<(), SessionError> {
+        stretcher.set(speed, key)?;
         let (long, shift) = (self.frames(BLEND), self.frames(SHIFT));
-        if speed == 1. {
+        if speed == 1. && key == 0. {
             return self.leave(stretcher, self.at.round() as i64, long);
         }
         let near = (long + 2 * shift + BLOCK) as f64 * stretcher.fastest();
@@ -613,11 +716,28 @@ impl<S: rodio::Source> Stretch<S> {
             // The plain sound comes in so that both would be at the end at once.
             let end = self.raw.end();
             let left = stretcher.takes((end as f64 - self.at).max(0.)).round() as usize;
+            if key != 0. {
+                return self.run_out(stretcher, left);
+            }
             return self.leave(stretcher, end as i64 - left as i64, long.min(left.saturating_sub(shift)));
         }
         self.block.resize(BLOCK * self.raw.channels, 0.);
         stretcher.make(&mut self.block, &mut self.raw)?;
         self.count(stretcher.at());
+        Ok(())
+    }
+
+    /// Make a block of the last of a song in another key, of which so many
+    /// frames are left to be heard.
+    fn run_out(&mut self, stretcher: &mut Stretcher, left: usize) -> Result<(), SessionError> {
+        let (edge, channels) = (self.frames(EDGE) as f32, self.raw.channels);
+        self.block.resize(left.min(BLOCK) * channels, 0.);
+        stretcher.make(&mut self.block, &mut self.raw)?;
+        for (i, frame) in self.block.chunks_mut(channels).enumerate() {
+            frame.iter_mut().for_each(|sample| *sample *= ((left - 1 - i) as f32 / edge).min(1.));
+        }
+        self.stretching = left > BLOCK;
+        self.count(if self.stretching { stretcher.at() } else { self.raw.end() as f64 });
         Ok(())
     }
 
@@ -681,7 +801,8 @@ impl<S: rodio::Source> Iterator for Stretch<S> {
         let sample = self.block[self.given];
         self.given += 1;
         if self.given.is_multiple_of(self.raw.channels) {
-            self.place += self.step;
+            // At a block's end it is known to the last digit.
+            self.place = if self.given == self.block.len() { self.at } else { self.place + self.step };
             self.tell();
         }
         if self.given == self.block.len() {
@@ -763,7 +884,11 @@ mod tests {
     }
 
     fn stage(source: SamplesBuffer, speed: f32) -> (Stretch<SamplesBuffer>, Arc<Tempo>) {
-        let tempo = Arc::new(Tempo::new(source.sample_rate().get(), source.channels().get(), speed));
+        in_key(source, speed, 0.)
+    }
+
+    fn in_key(source: SamplesBuffer, speed: f32, key: f32) -> (Stretch<SamplesBuffer>, Arc<Tempo>) {
+        let tempo = Arc::new(Tempo::new(source.sample_rate().get(), source.channels().get(), speed, key));
         (Stretch::new(source, tempo.clone(), None), tempo)
     }
 
@@ -835,7 +960,7 @@ mod tests {
         let mut sound = Vec::new();
         for speed in [1.5, 1.55, 2., 0.5, 1., 0.75, 1., 1.05, 1.] {
             sound.extend(stage.by_ref().take(RATE as usize / 2 * 2));
-            tempo.set_speed(speed);
+            tempo.set(speed, 0.);
         }
         sound.extend(stage.by_ref().take(RATE as usize));
         let sound = left(&sound);
@@ -849,7 +974,7 @@ mod tests {
     fn it_is_turned_down_only_while_it_is_stretched() {
         let (mut stage, tempo) = stage(tone(440., RATE, 2, 12.), 1.);
         let mut level = |speed: f32| {
-            tempo.set_speed(speed);
+            tempo.set(speed, 0.);
             // Past the glide, and the time until stretched sound joins in.
             stage.by_ref().take(RATE as usize / 2).for_each(drop);
             peaks(&left(&stage.by_ref().take(RATE as usize).collect::<Vec<_>>()), RATE).into_iter().fold(0f32, f32::max)
@@ -886,7 +1011,7 @@ mod tests {
                 let _ = stage.next();
                 let at = tempo.place().as_secs_f64();
                 if let Some((_, speed)) = next.next_if(|(n, _)| at > *n as f64 * 1.05) {
-                    tempo.set_speed(*speed);
+                    tempo.set(*speed, 0.);
                 }
                 let tick = &mut ticks[((at * 2.) as usize).min(11)];
                 let power = (sample * sample) as f64;
@@ -909,7 +1034,7 @@ mod tests {
                 while let Some(sample) = stage.next() {
                     sound.push(sample);
                     if tempo.place().as_millis() == change {
-                        tempo.set_speed(to);
+                        tempo.set(to, 0.);
                     }
                 }
                 let about = format!("from {from} to {to} at {change} ms");
@@ -988,7 +1113,7 @@ mod tests {
                 assert!(span.is_none_or(|span| span > 0 && (span + given).is_multiple_of(2)), "{span:?} after {given}");
                 given += 1;
                 if given == 20_001 {
-                    tempo.set_speed(1.);
+                    tempo.set(1., 0.);
                 }
             }
         }
@@ -1000,5 +1125,210 @@ mod tests {
         assert!(!can_keep(48_000, 6) && !can_keep(8_000, 2) && !can_keep(384_000, 2));
         let song = tone(440., RATE, 6, 0.2);
         assert!(stage(song.clone(), 1.5).0.eq(song));
+    }
+
+    const KEYS: [f32; 8] = [-6., -2.5, -1., -0.5, 0.5, 1., 2.5, 6.];
+
+    /// What a tone of this pitch is in another key.
+    fn moved(hz: f64, key: f32) -> f64 {
+        hz * 2f64.powf(key as f64 / 12.)
+    }
+
+    #[test]
+    fn a_key_is_a_half_semitone_in_range() {
+        let tidied = [0., 2., -2.3, 2.3, 9., -9., 0.2, -0.2, f32::NAN, f32::INFINITY].map(tidy_key);
+        assert_eq!(tidied, [0., 2., -2.5, 2.5, 6., -6., 0., 0., 0., 6.]);
+        assert!(tidied.iter().all(|key| *key != 0. || key.is_sign_positive()), "no -0");
+    }
+
+    #[test]
+    fn another_key_moves_the_pitch_and_nothing_else() {
+        for rate in [44_100, 48_000, 96_000] {
+            for key in KEYS {
+                for hz in [110., 440., 3_000.] {
+                    let (stage, tempo) = in_key(tone(hz, rate, 2, 2.), 1., key);
+                    let sound = left(&stage.collect::<Vec<_>>());
+                    let about = format!("{hz} Hz by {key} semitones at {rate} Hz");
+                    assert!(sound.len().abs_diff(rate as usize * 2) < 8, "{about}: {} frames", sound.len());
+                    // From the first frame to the last but for the edges.
+                    let edge = rate as usize / 100;
+                    let heard = pitch(&sound[edge..sound.len() - edge], rate);
+                    assert!((heard - moved(hz, key)).abs() < hz * 0.003, "{about}: {heard} Hz");
+                    let peaks = peaks(&sound[edge / 2..sound.len() - edge / 2], rate);
+                    let least = peaks.iter().copied().fold(1f32, f32::min);
+                    let most = peaks.iter().copied().fold(0f32, f32::max);
+                    assert!(least > 0.35 * DOWN && most < 0.65 * DOWN, "{about}: from {least} to {most}, {peaks:.2?}");
+                    assert_eq!(tempo.place().as_millis(), 2_000, "{about}");
+                }
+            }
+        }
+        // 440 Hz by six semitones are 622 Hz.
+        let sound = left(&in_key(tone(440., RATE, 2, 2.), 1., 6.).0.collect::<Vec<_>>());
+        assert!((pitch(&sound[480..95_000], RATE) - 622.25).abs() < 1.);
+    }
+
+    /// What is moved over the highest pitch there can be is gone, and is not
+    /// heard as another one.
+    #[test]
+    fn what_goes_over_the_top_does_not_come_back() {
+        let level = |hz: f64, key: f32| {
+            let sound = left(&in_key(tone(hz, RATE, 2, 1.), 1., key).0.collect::<Vec<_>>());
+            peaks(&sound[4_800..43_200], RATE).into_iter().fold(0f32, f32::max)
+        };
+        let (gone, stays) = (level(20_000., 6.), level(15_000., 6.));
+        assert!(gone < 0.004 && stays > 0.25, "{gone} and {stays}");
+    }
+
+    #[test]
+    fn a_key_and_a_speed_go_together() {
+        for (speed, key) in [(1.5, 3.), (0.5, -6.), (0.5, 6.), (2., -6.), (2.8, -6.), (4., 6.), (0.25, 3.5), (0.25, -6.)] {
+            let (stage, tempo) = in_key(tone(440., RATE, 2, 4.), speed, key);
+            let sound = left(&stage.collect::<Vec<_>>());
+            let about = format!("{key} semitones at {speed} times the speed");
+            let secs = sound.len() as f64 / RATE as f64;
+            assert!((secs * speed as f64 - 4.).abs() < 0.03, "{about}: {secs} s");
+            let heard = pitch(&sound[480..sound.len() - 480], RATE);
+            assert!((heard - moved(440., key)).abs() < 2., "{about}: {heard} Hz");
+            assert_eq!(tempo.place().as_millis(), 4_000, "{about}");
+        }
+    }
+
+    /// Too much for the crate in all, which is no reason to lose the speed too.
+    #[test]
+    fn at_a_very_high_or_low_speed_the_key_goes_as_far_as_it_can() {
+        for (speed, key, least) in [
+            (4., -6., 0.),
+            (3.5, -6., -2.),
+            (3., -6., -4.5),
+            (3., -1., -1.),
+            (2.8, -6., -6.),
+            (0.25, 6., 3.5),
+            (0.25, 2., 2.),
+            (0.29, 6., 6.),
+        ] {
+            let (stage, tempo) = in_key(tone(440., RATE, 2, 4.), speed, key);
+            assert_eq!(tempo.key(), least, "{key} at {speed}");
+            let sound = left(&stage.collect::<Vec<_>>());
+            assert!((sound.len() as f64 / RATE as f64 - 4. / speed as f64).abs() < 0.05, "{speed}");
+            let heard = pitch(&sound[4_800..sound.len() - 4_800], RATE);
+            assert!((heard - moved(440., least)).abs() < 2., "{key} at {speed}: {heard} Hz");
+        }
+    }
+
+    #[test]
+    fn a_change_of_key_makes_no_click() {
+        let hz = 440.;
+        let (mut stage, tempo) = stage(tone(hz, RATE, 2, 16.), 1.);
+        let mut sound = Vec::new();
+        for (speed, key) in [(1., 2.), (1., 2.5), (1., -6.), (1., 6.), (1., 0.), (1., 1.), (1.5, 1.), (1.5, 0.), (1., -1.), (1., 0.)] {
+            sound.extend(stage.by_ref().take(RATE as usize / 2 * 2));
+            tempo.set(speed, key);
+        }
+        sound.extend(stage.by_ref().take(RATE as usize));
+        let sound = left(&sound);
+        let natural = 0.5 * (std::f64::consts::TAU * moved(hz, 6.) / RATE as f64) as f32;
+        assert!(longest_step(&sound) < natural * 1.3, "{} to {natural}", longest_step(&sound));
+        let peaks = peaks(&sound, RATE);
+        assert!(peaks.iter().all(|peak| *peak > 0.15), "{peaks:.2?}");
+        // Back in its own key every sample is as it was.
+        let place = (tempo.place().as_secs_f64() * RATE as f64).round() as usize;
+        let song: Vec<f32> = tone(hz, RATE, 2, 16.).skip(place * 2).take(10_000).collect();
+        assert!(stage.take(10_000).eq(song));
+    }
+
+    /// Ticks as in `the_place_told_is_that_of_the_sound`, with the key changed on the way.
+    #[test]
+    fn the_place_told_is_that_of_the_sound_in_any_key() {
+        let ticking = |i: usize| {
+            let since = i % (RATE as usize / 2);
+            let loud = if (12_000..12_240).contains(&since) { 0.8 } else { 0. };
+            loud * (std::f32::consts::TAU * 2_000. * since as f32 / RATE as f32).sin()
+        };
+        let song = buffer(RATE, 2, (0..RATE as usize * 6).flat_map(|i| [ticking(i); 2]).collect());
+        let steady = KEYS.map(|key| vec![(1., key)]);
+        let changing = [
+            vec![(1., -6.), (1., 6.)],
+            vec![(1., 6.), (1., -6.), (1., 2.)],
+            vec![(1., 0.), (1., 3.), (1., 0.), (1., -3.)],
+            vec![(1.5, 2.), (0.75, -2.)],
+            vec![(1.5, 0.), (1.5, 6.), (1.5, -6.)],
+        ];
+        for steps in steady.into_iter().chain(changing) {
+            let (mut stage, tempo) = in_key(song.clone(), steps[0].0, steps[0].1);
+            let mut next = steps.iter().enumerate().skip(1).peekable();
+            let mut ticks = [(0f64, 0f64); 12];
+            while let Some(sample) = stage.next() {
+                let _ = stage.next();
+                let at = tempo.place().as_secs_f64();
+                if let Some((_, (speed, key))) = next.next_if(|(n, _)| at > *n as f64 * 1.05) {
+                    tempo.set(*speed, *key);
+                }
+                let tick = &mut ticks[((at * 2.) as usize).min(11)];
+                let power = (sample * sample) as f64;
+                *tick = (tick.0 + power, tick.1 + power * at);
+            }
+            let off = ticks.iter().enumerate().map(|(n, (power, sum))| (sum / power - (n as f64 / 2. + 0.2525)) * 1e3);
+            let off: Vec<f64> = off.collect();
+            assert!(off.iter().all(|off| off.abs() < 4.), "the ticks with {steps:?} are this many ms off: {off:.1?}");
+        }
+    }
+
+    #[test]
+    fn a_seek_in_another_key_begins_with_the_first_frame() {
+        for heard in [0, 1, 2_001, 191_000, 192_000 * 2] {
+            let (mut stage, tempo) = in_key(tone(440., RATE, 2, 3.), 1., 3.);
+            let heard = stage.by_ref().take(heard).count();
+            stage.try_seek(Duration::from_secs(1)).unwrap();
+            assert_eq!(tempo.place(), Duration::from_secs(1));
+            let mut sound: Vec<f32> = stage.by_ref().collect();
+            if heard % 2 == 1 {
+                sound.remove(0);
+            }
+            assert_eq!(tempo.place().as_millis(), 3_000);
+            assert!(sound.len().abs_diff(RATE as usize * 4) < 16, "after {heard}: {}", sound.len());
+            let early = pitch(&left(&sound)[150..3_000], RATE);
+            assert!((early - moved(440., 3.)).abs() < 8., "after {heard}: {early} Hz");
+        }
+    }
+
+    #[test]
+    fn a_short_song_in_another_key_is_heard_whole() {
+        for millis in [1, 5, 50, 119, 200] {
+            let (stage, tempo) = in_key(tone(440., RATE, 2, millis as f64 / 1e3), 1., -4.);
+            let sound: Vec<f32> = stage.collect();
+            assert!(sound.len().abs_diff(millis * 96) < 8, "{millis} ms: {}", sound.len());
+            assert!(sound.iter().all(|sample| sample.is_finite()));
+            assert_eq!(tempo.place().as_millis(), millis as u128);
+        }
+        assert_eq!(in_key(buffer(RATE, 2, Vec::new()), 1., 2.).0.count(), 0);
+    }
+
+    #[test]
+    fn the_key_stays_where_it_cannot_be_changed() {
+        let song = tone(440., RATE, 6, 0.2);
+        assert!(in_key(song.clone(), 1., 3.).0.eq(song));
+        let song = tone(440., 22_050, 2, 0.2);
+        assert!(in_key(song.clone(), 1., 3.).0.eq(song));
+    }
+
+    /// How long a second of stereo takes, and the first and the longest block
+    /// of it: `cargo test --release stretching_takes -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn stretching_takes() {
+        for (speed, key) in [(1., 0.), (1.25, 0.), (1., 2.), (1., -6.), (1., 6.), (1.25, 2.)] {
+            let (mut stage, _) = in_key(tone(440., RATE, 2, 10.), speed, key);
+            let (mut blocks, begun) = (Vec::new(), std::time::Instant::now());
+            loop {
+                let since = std::time::Instant::now();
+                if stage.by_ref().take(BLOCK * 2).count() == 0 {
+                    break;
+                }
+                blocks.push(since.elapsed().as_secs_f64() * 1e3);
+            }
+            let (all, longest) = (begun.elapsed().as_secs_f64() * 1e3, blocks.iter().fold(0f64, |most, x| most.max(*x)));
+            let secs = (blocks.len() * BLOCK) as f64 / RATE as f64;
+            println!("{speed} times, {key} semitones: {:.1} ms a second, first {:.1} ms, longest {longest:.1} ms", all / secs, blocks[0]);
+        }
     }
 }
