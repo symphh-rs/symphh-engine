@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use rodio::cpal::{self, traits::HostTrait as _};
@@ -1063,7 +1063,25 @@ fn device_name(device: Option<&rodio::Device>) -> String {
         .unwrap_or_else(|| "Unknown device".into())
 }
 
-/// What an output reports of its device, from a thread of the system's.
+/// Counts as an output reads, so that it shows whether it still does.
+#[derive(Default)]
+struct Pulse(AtomicU32);
+
+impl Pulse {
+    /// Once before each sample and once after it, by the one thread that reads.
+    fn beat(&self) {
+        self.0.store(self.0.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// The count, 0 before the first sample. It is odd while a sample is
+    /// waited for, as with a song on a disk that has to wake up.
+    fn count(&self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// What is known of an output from its own threads: what it reports of its
+/// device, and that it reads.
 #[derive(Clone, Default)]
 struct Reports {
     /// Set whenever the system moves the sound to another device.
@@ -1071,6 +1089,7 @@ struct Reports {
     /// Set for good once the device is gone and the output silent. Each output
     /// has its own, so that a late word from an old one says nothing of the next.
     lost: Arc<AtomicBool>,
+    pulse: Arc<Pulse>,
 }
 
 impl Reports {
@@ -1081,8 +1100,8 @@ impl Reports {
             // `StreamInvalidated` is among the rest for now. cpal says of it
             // that the output must be opened again, and reports as it some
             // failures of Android's sound, a restart of iOS's, and some mere
-            // changes of where iOS sends it. Whether it should count as lost
-            // is to be decided with the phone app.
+            // changes of where iOS sends it. Where it has stopped the output,
+            // that shows in the pulse.
             _ => {}
         }
     }
@@ -1194,6 +1213,7 @@ type Sound = rodio::queue::SourcesQueueOutput;
 /// goes back, with all that is loaded in it, for the next output to play on.
 struct Lent {
     sound: Sound,
+    pulse: Arc<Pulse>,
     deck: usize,
     back: Sender<(usize, Sound)>,
 }
@@ -1209,7 +1229,10 @@ impl Iterator for Lent {
     type Item = rodio::Sample;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.sound.next()
+        self.pulse.beat();
+        let sample = self.sound.next();
+        self.pulse.beat();
+        sample
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1248,11 +1271,15 @@ struct Opened<S> {
 
 /// What the thread that holds the output is asked to do.
 enum Ask {
-    /// Open it again. The answer is the new output, and its `Reports::lost`.
-    Reopen(Sender<Result<(Output, Arc<AtomicBool>)>>),
+    /// Open it again. The answer is the new output, and what it reports to.
+    Reopen(Sender<Result<(Output, Reports)>>),
     /// Close it, and leave it closed.
     Close(Sender<Result<()>>),
 }
+
+/// How long an output that has begun to read may read nothing before it is
+/// taken for lost. Moving to other headphones takes some of them about a second.
+const STILL: Duration = Duration::from_secs(2);
 
 /// How long a closed output may take to give the decks' sounds back.
 const GIVE_BACK: Duration = Duration::from_secs(1);
@@ -1327,7 +1354,7 @@ fn keep_output<S>(
                 continue;
             }
         };
-        let fresh = Reports { moved: reports.moved.clone(), lost: Arc::default() };
+        let fresh = Reports { moved: reports.moved.clone(), ..Reports::default() };
         let opened = match open(fresh.clone()) {
             Ok(opened) => opened,
             Err(err) => {
@@ -1343,12 +1370,12 @@ fn keep_output<S>(
         }
         for (deck, sound) in sounds.iter_mut().enumerate() {
             if let Some(sound) = sound.take() {
-                opened.mixer.add(Lent { sound, deck, back: back.clone() });
+                opened.mixer.add(Lent { sound, pulse: fresh.pulse.clone(), deck, back: back.clone() });
             }
         }
         stream = Some(opened.stream);
         reports = fresh;
-        let _ = answer.send(Ok((opened.output, reports.lost.clone())));
+        let _ = answer.send(Ok((opened.output, reports.clone())));
     }
     // The player is gone, and the device stays open all the same.
     loop {
@@ -1361,12 +1388,10 @@ fn keep_output<S>(
 /// `play` and `seek` may wait for the output to read on, and where it has
 /// stopped they never return. That is so when the output is lost, which
 /// `output_lost` tells, and on iOS during an interruption such as a call,
-/// which is not reported here: the app has to know of it by itself. It may
-/// also be so after a failure the output reports as `StreamInvalidated`, which
-/// is not counted as lost yet (see `Reports::take`), so `output_lost` stays
-/// false for it. Do not call them then. A call that hangs cannot be helped
-/// from outside, as a `Player` is not `Sync`: no other thread can open the
-/// output again for it.
+/// which is not reported here and shows only after two seconds: the app has to
+/// know of it by itself. Do not call them then. A call that hangs cannot be
+/// helped from outside, as a `Player` is not `Sync`: no other thread can open
+/// the output again for it.
 pub struct Player {
     decks: [Deck; DECKS],
     /// The deck carrying the current track.
@@ -1400,11 +1425,10 @@ pub struct Player {
     /// output. They stay when another is opened, as a deck's songs must all be
     /// alike to join without a gap; rodio converts for an output that differs.
     layout: (u32, u16),
-    /// Set when the system has moved the sound to another device since
-    /// `output` was filled in.
-    moved: Arc<AtomicBool>,
-    /// Set when the device of the present output is gone.
-    lost: RefCell<Arc<AtomicBool>>,
+    /// What the present output reports.
+    reports: RefCell<Reports>,
+    /// The count of its pulse when that was last looked at and had moved on.
+    read: Cell<(u32, Instant)>,
     /// Asks the audio thread to open the output again, or to close it.
     asks: Sender<Ask>,
 }
@@ -1426,14 +1450,14 @@ impl Player {
         let (tx, rx) = channel();
         let (asks, requests) = channel();
         let reports = Reports::default();
-        let Reports { moved, lost } = reports.clone();
+        let told = reports.clone();
         std::thread::Builder::new().name("audio-output".into()).spawn(move || {
             match open(reports.clone()) {
                 Ok(Opened { stream, mixer, output }) => {
                     let (back, returned) = channel();
                     let decks = std::array::from_fn(|n| {
                         let (player, sound) = deck(&output);
-                        mixer.add(Lent { sound, deck: n, back: back.clone() });
+                        mixer.add(Lent { sound, pulse: reports.pulse.clone(), deck: n, back: back.clone() });
                         player
                     });
                     let _ = tx.send(Ok((decks, output)));
@@ -1445,7 +1469,7 @@ impl Player {
             }
         })?;
         let (decks, output) = rx.recv().context("audio thread stopped before it started")??;
-        Ok(Self { moved, lost: RefCell::new(lost), asks, ..Self::with_decks(decks, output) })
+        Ok(Self { reports: RefCell::new(told), asks, ..Self::with_decks(decks, output) })
     }
 
     /// Whether the device sound went to is gone, headphones pulled out for
@@ -1454,8 +1478,22 @@ impl Player {
     /// may wait for ever on the output that stopped, so ask this before
     /// calling them. A system that moves the sound to another device by itself
     /// has not lost it.
+    ///
+    /// An output that stops without a word, as PipeWire's does when PipeWire is
+    /// started again, counts as lost when it has read nothing for two seconds,
+    /// and no more once it reads on. That shows only to one who asks again and
+    /// again, as `poll` does too.
     pub fn output_lost(&self) -> bool {
-        self.lost.borrow().load(Ordering::Relaxed)
+        let Reports { lost, pulse, .. } = &*self.reports.borrow();
+        let count = pulse.count();
+        let (before, since) = self.read.get();
+        // One that waits for a song would do so again if it were opened
+        // afresh, and headphones without a wire take their time to begin.
+        if count != before || count % 2 == 1 || count == 0 {
+            self.read.set((count, Instant::now()));
+            return lost.load(Ordering::Relaxed);
+        }
+        lost.load(Ordering::Relaxed) || since.elapsed() >= STILL
     }
 
     /// Open the system's default output afresh and carry on there: the same
@@ -1469,9 +1507,10 @@ impl Player {
     pub fn reopen_output(&self) -> Result<()> {
         let (answer, answered) = channel();
         self.asks.send(Ask::Reopen(answer)).map_err(|_| anyhow!("The audio thread has stopped"))?;
-        let (output, lost) = answered.recv().context("the audio thread stopped")??;
+        let (output, reports) = answered.recv().context("the audio thread stopped")??;
         self.output.replace(output);
-        self.lost.replace(lost);
+        self.reports.replace(reports);
+        self.read.set((0, Instant::now()));
         Ok(())
     }
 
@@ -1507,8 +1546,8 @@ impl Player {
             volume: Cell::new(1.),
             layout: (output.rate, output.channels),
             output: RefCell::new(output),
-            moved: Arc::default(),
-            lost: RefCell::default(),
+            reports: RefCell::default(),
+            read: Cell::new((0, Instant::now())),
             // Nobody listens, until `open_with` puts in one that is heard.
             asks: channel().0,
         }
@@ -1686,6 +1725,7 @@ impl Player {
     /// Housekeeping, called regularly: lets go of what was kept for songs that
     /// are over. One that has faded out ends by itself.
     pub fn poll(&self) {
+        self.output_lost();
         // A source that has been dropped has let go of its gain.
         self.gains.borrow_mut().retain(|(_, gain)| Arc::strong_count(gain) > 1);
         self.waits.borrow_mut().retain(|(_, wait)| Arc::strong_count(wait) > 1);
@@ -1738,7 +1778,7 @@ impl Player {
 
     /// What is known just now about the sound on its way out.
     pub fn snapshot(&self) -> Snapshot {
-        if self.moved.swap(false, Ordering::Relaxed) {
+        if self.reports.borrow().moved.swap(false, Ordering::Relaxed) {
             self.output.borrow_mut().device = device_name(cpal::default_host().default_output_device().as_ref());
         }
         let (song, held_db) = match self.sounding() {
@@ -3636,7 +3676,8 @@ mod tests {
             let player = system.player();
             assert!(!player.output_lost());
             system.report(0, error);
-            assert_eq!((player.moved.load(Ordering::Relaxed), player.output_lost()), (moved, lost), "{error:?}");
+            let told = player.reports.borrow().moved.load(Ordering::Relaxed);
+            assert_eq!((told, player.output_lost()), (moved, lost), "{error:?}");
         }
     }
 
@@ -3657,6 +3698,79 @@ mod tests {
         assert!(!player.output_lost());
         system.report(1, rodio::CpalErrorKind::DeviceNotAvailable);
         assert!(player.output_lost());
+    }
+
+    /// As when PipeWire is started again: the output says nothing of it.
+    #[test]
+    fn an_output_that_stops_reading_is_lost_though_it_says_nothing() {
+        let system = System::default();
+        let player = system.player();
+        let wait = || std::thread::sleep(STILL + Duration::from_millis(100));
+        // Headphones without a wire take their time to begin.
+        assert!(!player.output_lost());
+        wait();
+        assert!(!player.output_lost(), "it has yet to begin");
+        system.hear(480);
+        assert!(!player.output_lost());
+        wait();
+        assert!(player.output_lost());
+        // It may only have been late.
+        system.hear(480);
+        assert!(!player.output_lost());
+    }
+
+    /// A song that is waited for in the middle, as on a disk that has to wake up.
+    struct Slow {
+        given: usize,
+        wait: Receiver<()>,
+    }
+
+    impl Iterator for Slow {
+        type Item = rodio::Sample;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.given == 4_000 {
+                let _ = self.wait.recv();
+            }
+            self.given += 1;
+            (self.given < 20_000).then_some(0.5)
+        }
+    }
+
+    impl rodio::Source for Slow {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> rodio::ChannelCount {
+            NonZero::new(2).unwrap()
+        }
+
+        fn sample_rate(&self) -> rodio::SampleRate {
+            NonZero::new(48_000).unwrap()
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    /// It holds the output up, and another would have to wait as long.
+    #[test]
+    fn an_output_that_waits_for_a_song_is_not_lost() {
+        let system = System::default();
+        let player = system.player();
+        let (go, wait) = channel();
+        player.play(Audio::of(Box::new(Slow { given: 0, wait })), 0., 0.);
+        std::thread::scope(|scope| {
+            let heard = scope.spawn(|| system.hear(4_800));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!player.output_lost());
+            std::thread::sleep(STILL + Duration::from_millis(100));
+            assert!(!player.output_lost());
+            go.send(()).unwrap();
+            assert!(heard.join().unwrap().iter().any(|sample| *sample != 0.));
+        });
     }
 
     #[test]

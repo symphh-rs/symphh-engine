@@ -91,9 +91,8 @@ Four more things to know:
   8.0 (API 26) is the oldest that works.
 - `Player::play` and `Player::seek` never return on an output that has stopped.
   Ask `output_lost()` first, and on iOS do not call them during an interruption
-  such as a phone call, which the engine is not told of. `output_lost()` does
-  not tell of every failure of an output yet; the documentation of `Player`
-  says which.
+  such as a phone call, which the engine is not told of. `output_lost()` tells
+  of an output that stops without a word only after two seconds.
 - A paused player goes on feeding its output silence. A phone should not:
   `Player::close_output()` closes it with everything loaded kept, and
   `reopen_output()` carries on.

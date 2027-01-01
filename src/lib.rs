@@ -28,9 +28,9 @@
 //!   oldest that works.
 //! - **Not call `play` or `seek` on a [`player::Player`] whose output has
 //!   stopped.** They never return then. [`player::Player::output_lost`] tells
-//!   of an output that is gone, though not yet of every failure of one; an
-//!   interruption on iOS, such as a call, the app has to know of by itself.
-//!   [`player::Player`] says more.
+//!   of an output that is gone, though of one that stops without a word only
+//!   after two seconds; an interruption on iOS, such as a call, the app has to
+//!   know of by itself. [`player::Player`] says more.
 
 mod ahead;
 pub mod artist;
