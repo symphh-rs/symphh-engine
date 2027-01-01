@@ -31,6 +31,9 @@ This is everything the player does that needs no window, as a Rust library:
 - **Lyrics.** From files, tags, servers and lrclib.net; timed lines; readings
   for Chinese, Japanese and Korean, with furigana from a Japanese dictionary;
   translation.
+- **Listening with others.** What somebody else on the same Navidrome server
+  plays, followed in step (`along`), and the groups of a Jellyfin server, whose
+  members share a queue and hear it at the same moment (`together`).
 - **What is kept.** Settings, sources, the saved queue, likes and playlists,
   the play record, sign-in tokens, and telling a server what was played.
 
@@ -79,7 +82,7 @@ symphh_engine::program::set_device("Phone");
 A desktop program needs neither of these two: the engine then uses the system's
 usual folders, with `symphh` under each.
 
-Four more things to know:
+Five more things to know:
 
 - On Android, `ndk-context` has to be initialised with the Java VM and the
   app's context before `Player::open()`, or opening the output panics. Android
@@ -93,6 +96,9 @@ Four more things to know:
   `Player::close_output()` closes it with everything loaded kept, and
   `reopen_output()` carries on.
 
+- In a group of a Jellyfin server (`together`) everybody starts a song at the
+  same moment. `Player::load` has it ready without a sound, `is_ready` tells
+  when enough of it is here, and `Player::resume_at` starts it exactly then.
 - A song from a server may still be arriving while it plays. When it stops
   coming for good, `Player::broken_off()` says so once the listener has reached
   that place: ask for the song again and go on from there. `Player::waiting()`

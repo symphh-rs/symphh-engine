@@ -22,6 +22,11 @@
 //!   listener has come to where it broke, and the program asks for the song
 //!   again and goes on from there. After [`sources::Broken::cut_short`] it
 //!   asks for the song's own file, not for a converted copy.
+//! - **In a group, do what it is told to, and when.** [`together::Together`]
+//!   says what a member of a group on a Jellyfin server has to do; the program
+//!   hands it all that [`sources::groups::Line`] hears, passes on what it asks,
+//!   and takes its steps ten times a second. [`player::Player::load`],
+//!   [`player::Player::is_ready`] and [`player::Player::resume_at`] are for that.
 //! - **On Android, initialise `ndk-context`** with the Java VM and the app's
 //!   context before [`player::Player::open`]. cpal asks for them as it opens
 //!   an output, and panics where there are none. Android 8.0 (API 26) is the
