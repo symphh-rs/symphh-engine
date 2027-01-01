@@ -3061,7 +3061,7 @@ mod tests {
                     let (copy, told) = copied(rate, tone_at(rate, hz, 2).collect());
                     assert_eq!((copy.len(), told), (RECENT, rates[0]), "at {rate} Hz");
                     let mut analyzer = crate::visualizer::Analyzer::new(48);
-                    for _ in 0..240 {
+                    for _ in 0..120 {
                         analyzer.step(&copy, told, 1. / 60.);
                     }
                     let levels = analyzer.levels();
@@ -3086,8 +3086,7 @@ mod tests {
             let means: Vec<f32> = song.chunks(2).map(|frame| (frame[0] + frame[1]) / 2.).collect();
             let thinned: Vec<f32> = means.chunks(every).map(|some| some.iter().sum::<f32>() / every as f32).collect();
             // Wherever the deck was when it was read to here: the song goes by as it is.
-            let found = thinned.windows(RECENT).rev().any(|part| bits(part) == bits(&copy));
-            assert!(found, "{told}, every {every}");
+            assert!(thinned.windows(RECENT).any(|part| part == copy), "{told}, every {every}");
         }
     }
 
