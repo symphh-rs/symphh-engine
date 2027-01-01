@@ -762,7 +762,7 @@ impl<S: rodio::Source> rodio::Source for Late<S> {
 /// tells of the song it is from.
 #[derive(Default)]
 struct Recent {
-    /// Mono samples, newest last.
+    /// Mono samples, newest last, and how many of them make a second.
     samples: VecDeque<f32>,
     rate: u32,
     /// Which source is writing: the newest one that has started producing sound.
@@ -774,8 +774,12 @@ struct Recent {
 
 /// How much recent audio is kept: enough for one bass spectrum.
 const RECENT: usize = 8192;
+/// The most samples a second of it has. At a higher rate the same number of
+/// them would be too short a time to tell one low note from another.
+const RECENT_RATE: u32 = 48_000;
 
-/// Passes audio through untouched while copying it (mixed to mono) into `Recent`.
+/// Passes audio through untouched while copying it (mixed to mono, and thinned
+/// out at a high rate) into `Recent`.
 struct Tap<S> {
     source: S,
     recent: Arc<Mutex<Recent>>,
@@ -786,6 +790,8 @@ struct Tap<S> {
     held: Arc<Held>,
     /// Running sum and count of the current frame's channels.
     frame: (f32, u16),
+    /// The same of the frames that make one sample of the copy.
+    thinned: (f32, u32),
 }
 
 impl<S: rodio::Source> Iterator for Tap<S> {
@@ -801,6 +807,16 @@ impl<S: rodio::Source> Iterator for Tap<S> {
             let song = self.layout.get().map_or(channels, |(_, song)| song);
             let mono = self.frame.0 / carrying(song, channels) as f32;
             self.frame = (0., 0);
+            let rate = self.source.sample_rate().get();
+            let every = rate.div_ceil(RECENT_RATE);
+            self.thinned.0 += mono;
+            self.thinned.1 += 1;
+            if self.thinned.1 < every {
+                return Some(sample);
+            }
+            // Their mean leaves out enough of what is too high for the copy.
+            let mono = self.thinned.0 / self.thinned.1 as f32;
+            self.thinned = (0., 0);
             // Never wait on the UI thread from the audio thread: skip if it is reading.
             if let Ok(mut recent) = self.recent.try_lock() {
                 // During a crossfade two sources play; only the newer one is shown.
@@ -810,7 +826,7 @@ impl<S: rodio::Source> Iterator for Tap<S> {
                         recent.layout = self.layout.clone();
                         recent.held = self.held.clone();
                     }
-                    recent.rate = self.source.sample_rate().get();
+                    recent.rate = rate / every;
                     if recent.samples.len() >= RECENT {
                         recent.samples.pop_front();
                     }
@@ -1518,6 +1534,7 @@ impl Player {
             layout,
             held,
             frame: (0., 0),
+            thinned: (0., 0),
         };
         Faded::new(copied, volume.clone())
     }
@@ -1665,7 +1682,8 @@ impl Player {
         self.shared.set(effects);
     }
 
-    /// The latest mono audio and its sample rate, for the visualiser.
+    /// The latest mono audio and its sample rate, for the visualiser. That is
+    /// the output's rate, or a part of it where that is above 48 kHz.
     pub fn recent(&self) -> (Vec<f32>, u32) {
         match self.recent.lock() {
             Ok(recent) => (recent.samples.iter().copied().collect(), recent.rate),
@@ -3026,6 +3044,51 @@ mod tests {
         }
     }
 
+    /// What the visualiser is given of this song at the rate of the output,
+    /// once more of it has played than is kept.
+    fn copied(rate: u32, song: Vec<f32>) -> (Vec<f32>, u32) {
+        let (player, heard) = playing_into_the_mixer(rate);
+        player.play(audio(rate, 2, song), 0., 0.);
+        heard.take(rate as usize).for_each(drop);
+        player.recent()
+    }
+
+    #[test]
+    fn a_tone_lights_the_same_bar_at_any_rate() {
+        for hz in [60., 1_000.] {
+            for rates in [[44_100, 88_200, 176_400], [48_000, 96_000, 192_000]] {
+                let seen = rates.map(|rate| {
+                    let (copy, told) = copied(rate, tone_at(rate, hz, 2).collect());
+                    assert_eq!((copy.len(), told), (RECENT, rates[0]), "at {rate} Hz");
+                    let mut analyzer = crate::visualizer::Analyzer::new(48);
+                    (0..240).for_each(|_| drop(analyzer.step(&copy, told, 1. / 60.).len()));
+                    let levels = analyzer.levels();
+                    let bar = (0..48).max_by(|&a, &b| levels[a].total_cmp(&levels[b])).unwrap();
+                    (bar, levels[bar])
+                });
+                let [(bar, height), higher @ ..] = seen;
+                assert!(height > 0.5, "{hz} Hz: {seen:?}");
+                assert!(higher.iter().all(|(b, h)| *b == bar && (h - height).abs() < 0.05), "{hz} Hz: {seen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_visualisers_copy_is_thinned_out_only_above_48_khz() {
+        for (rate, every, told) in
+            [(44_100, 1, 44_100), (48_000, 1, 48_000), (88_200, 2, 44_100), (96_000, 2, 48_000), (192_000, 4, 48_000)]
+        {
+            let song = noise(2, rate as usize);
+            let (copy, rate) = copied(rate, song.clone());
+            assert_eq!(rate, told);
+            let means: Vec<f32> = song.chunks(2).map(|frame| (frame[0] + frame[1]) / 2.).collect();
+            let thinned: Vec<f32> = means.chunks(every).map(|some| some.iter().sum::<f32>() / every as f32).collect();
+            // Wherever the deck was when it was read to here: the song goes by as it is.
+            let found = thinned.windows(RECENT).rev().any(|part| bits(part) == bits(&copy));
+            assert!(found, "{told}, every {every}");
+        }
+    }
+
     #[test]
     fn the_position_survives_a_change_of_speed() {
         for keep in [true, false] {
@@ -3481,6 +3544,7 @@ mod tests {
             layout: Arc::default(),
             held: Arc::default(),
             frame: (0., 0),
+            thinned: (0., 0),
         };
         tap.by_ref().take(3).for_each(drop);
         tap.try_seek(Duration::from_millis(10)).unwrap();
