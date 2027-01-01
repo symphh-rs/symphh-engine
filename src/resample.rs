@@ -149,6 +149,20 @@ impl Converter {
         Ok(made > 0)
     }
 
+    /// The same for the last of a song that another joins: nothing fills it up,
+    /// so what needs the sound after it is yet to be made.
+    fn run_last(&mut self, input: &[f32], block: &mut Vec<f32>) -> anyhow::Result<bool> {
+        let frames = input.len() / self.resampler.nbr_channels();
+        if frames == 0 {
+            return Ok(false);
+        }
+        self.resampler.set_chunk_size(frames)?;
+        let ran = self.run(input, block);
+        // A chunk of the length it was made with is never refused.
+        let _ = self.resampler.set_chunk_size(CHUNK);
+        ran
+    }
+
     /// Get ready to take over from `old`. The next input is the song's frame
     /// `heard`, and the first frame wanted from here is number `wanted`.
     fn follow(&mut self, old: &Converter, heard: u64, wanted: u64) -> anyhow::Result<()> {
@@ -176,6 +190,19 @@ impl Converter {
 /// Where a helper thread leaves a new converter for the audio thread, which
 /// only ever tries the lock.
 type Building = Arc<Mutex<Option<Result<Converter, ResamplerConstructionError>>>>;
+
+/// What a song leaves to the one that joins it: its converter, which still
+/// holds its last few milliseconds. They are made once the next song's first
+/// sound is there, and so count as that one's.
+#[derive(Default)]
+pub(crate) struct Left {
+    /// The rate and channels of the song that is to join, if it is converted.
+    wanted: Option<(u32, u16)>,
+    converter: Option<Converter>,
+    /// As in `Resample`.
+    heard: u64,
+    made: u64,
+}
 
 /// A source converted to the output's rate. One already at that rate passes
 /// through as it is, and so does one that cannot be converted, or no longer
@@ -211,6 +238,15 @@ pub struct Resample<S> {
     /// Finished sound waiting to be handed out, and how much of it has been.
     block: Vec<f32>,
     given: usize,
+    /// What the song before leaves, if this one is to join it, and what this
+    /// one leaves to the next.
+    joins: Option<Arc<Mutex<Left>>>,
+    leaves: Option<Arc<Mutex<Left>>>,
+    /// The converter has gone over to the next song.
+    handed: bool,
+    /// The song's own converter, where it goes on with that of the one before.
+    /// Kept, as giving it back could hold up the audio thread.
+    spare: Option<Converter>,
 }
 
 impl<S: rodio::Source> Resample<S> {
@@ -237,9 +273,56 @@ impl<S: rodio::Source> Resample<S> {
             made: 0,
             block: Vec::new(),
             given: 0,
+            joins: None,
+            leaves: None,
+            handed: false,
+            spare: None,
         };
         stage.begin(from);
         stage
+    }
+
+    /// Join the song that leaves `before`, which is to be heard right before,
+    /// and leave the same to the next. Not for the audio thread.
+    pub(crate) fn joining(self, before: Option<Arc<Mutex<Left>>>, leaves: Arc<Mutex<Left>>) -> Self {
+        if let Some(before) = &before && let Ok(mut left) = before.lock() {
+            left.wanted = self.converter.as_ref().map(|_| self.from);
+        }
+        Self { joins: before, leaves: Some(leaves), ..self }
+    }
+
+    /// Go on with the converter of the song before, where it left one.
+    fn go_on(&mut self) {
+        // Nobody else has it by now: that song is over.
+        let Some(Ok(mut left)) = self.joins.as_ref().map(|before| before.try_lock()) else { return };
+        let Some(converter) = left.converter.take() else { return };
+        // If the settings have changed since, it is changed on the way.
+        self.asked = converter.settings;
+        (self.heard, self.made) = (left.heard, left.made);
+        self.spare = self.converter.replace(converter);
+    }
+
+    /// Whether another song like this one is to go on from its end.
+    fn is_joined(&self) -> bool {
+        let left = self.leaves.as_ref().and_then(|leaves| leaves.try_lock().ok());
+        self.ended && left.is_some_and(|left| left.wanted == Some(self.from))
+    }
+
+    /// Leave the converter to the next song.
+    fn leave(&mut self) {
+        if let Some(leaves) = &self.leaves && let Ok(mut left) = leaves.try_lock() {
+            (left.heard, left.made) = (self.heard, self.made);
+            left.converter = self.converter.take();
+            self.handed = true;
+        }
+    }
+
+    /// Have it back.
+    fn take_back(&mut self) {
+        if let Some(leaves) = &self.leaves && let Ok(mut left) = leaves.try_lock() {
+            self.converter = left.converter.take();
+        }
+        self.handed = false;
     }
 
     /// Start on sound of this rate and these channels.
@@ -325,6 +408,9 @@ impl<S: rodio::Source> Resample<S> {
         if let Some(settings) = self.shared.newer(&mut self.seen, |effects| effects.resampling) {
             self.settings = settings;
         }
+        if self.heard == 0 {
+            self.go_on();
+        }
         while self.block.is_empty() && !self.ended {
             self.input.clear();
             if let Some((from, frame)) = self.next.take() {
@@ -341,11 +427,16 @@ impl<S: rodio::Source> Resample<S> {
 
             // A song's last chunk is not worth a change.
             let changed = if more { self.changed() } else { None };
+            let joined = !more && self.is_joined();
             let Some(converter) = &mut self.converter else {
                 std::mem::swap(&mut self.block, &mut self.input);
                 continue;
             };
-            let mut going = match converter.run(&self.input, &mut self.block) {
+            let ran = match joined {
+                true => converter.run_last(&self.input, &mut self.block),
+                false => converter.run(&self.input, &mut self.block),
+            };
+            let mut going = match ran {
                 Ok(going) => going,
                 Err(error) => {
                     // From here on the song passes through, beginning with this chunk.
@@ -356,9 +447,11 @@ impl<S: rodio::Source> Resample<S> {
                     continue;
                 }
             };
-            if more {
+            if more || joined {
                 self.made += (self.block.len() / channels) as u64;
-                if let Some(mut new) = changed {
+                if joined {
+                    self.leave();
+                } else if let Some(mut new) = changed {
                     // The new filter hears this chunk too, so that it is in
                     // full swing when its own sound is first used.
                     let before = self.block.len();
@@ -432,7 +525,7 @@ impl<S: rodio::Source> rodio::Source for Resample<S> {
     }
 
     fn sample_rate(&self) -> rodio::SampleRate {
-        let rate = if self.converter.is_some() { self.to } else { self.from.0 };
+        let rate = if self.converter.is_some() || self.handed { self.to } else { self.from.0 };
         rodio::SampleRate::new(rate).unwrap_or(self.source.sample_rate())
     }
 
@@ -450,6 +543,11 @@ impl<S: rodio::Source> rodio::Source for Resample<S> {
         self.ended = false;
         self.heard = 0;
         self.made = 0;
+        self.joins = None;
+        // The next song does not go on from here after all.
+        if self.handed {
+            self.take_back();
+        }
         if let Some(converter) = &mut self.converter {
             converter.restart();
         }
@@ -900,6 +998,115 @@ mod tests {
             let frame = &middle[4_800..4_802];
             assert!((frame[0] - 0.25).abs() < 0.01 && (frame[1] + 0.25).abs() < 0.01, "{frame:?}");
         }
+    }
+
+    /// A song in parts, each joining the one before, and what each is heard of.
+    fn in_parts(whole: &SamplesBuffer, parts: &[usize], to: u32, settings: Resampling) -> Vec<Vec<f32>> {
+        let (rate, channels, mut whole) = (whole.sample_rate().get(), whole.channels().get(), whole.clone());
+        let mut before = None;
+        let stages: Vec<_> = (parts.iter())
+            .map(|frames| {
+                let leaves = Arc::<Mutex<Left>>::default();
+                let part = buffer(rate, channels, whole.by_ref().take(frames * channels as usize).collect());
+                stage(part, to, settings).joining(before.replace(leaves.clone()), leaves)
+            })
+            .collect();
+        stages.into_iter().map(|stage| stage.collect()).collect()
+    }
+
+    /// How far two sounds are apart at most.
+    fn apart(one: &[f32], other: &[f32]) -> f32 {
+        assert_eq!(one.len(), other.len());
+        one.iter().zip(other).fold(0f32, |most, (a, b)| most.max((a - b).abs()))
+    }
+
+    #[test]
+    fn songs_that_join_sound_as_if_they_were_one() {
+        for (from, to) in [(FROM, TO), (TO, FROM), (FROM, 88_200), (FROM, 96_000), (88_200, TO), (96_000, FROM)] {
+            for (quality, channels) in [(Quality::Fast, 1), (Quality::High, 2), (Quality::Best, 2), (Quality::High, 6)] {
+                let whole = tone(440., 0.2, from, channels, 1.);
+                let unbroken = through(whole.clone(), to, of(quality));
+                let all = from as usize;
+                // Also where a part is a whole number of chunks, and where there is next to nothing of one.
+                for parts in [
+                    vec![20_001, all - 20_001],
+                    vec![CHUNK * 9, all - CHUNK * 9],
+                    vec![all - 1, 1],
+                    vec![1, 300, 40, CHUNK + 1, 1, all - CHUNK - 343],
+                ] {
+                    let heard = in_parts(&whole, &parts, to, of(quality));
+                    let about = format!("{parts:?} of {channels} channels from {from} to {to}, {quality:?}");
+                    let most = apart(&heard.concat(), &unbroken);
+                    assert!(most < 1e-6, "{about}: {most}");
+                    // What a part is short of is only what the filter needs of the next.
+                    let secs = heard[0].len() as f64 / channels as f64 / to as f64;
+                    let early = parts[0] as f64 / from as f64 - secs;
+                    assert!((0. ..0.0062).contains(&early), "{about}: {early} s early");
+                }
+            }
+        }
+    }
+
+    /// They end and begin as they always did.
+    #[test]
+    fn songs_of_different_rates_or_channels_do_not_join() {
+        let first = tone(440., 0.2, FROM, 2, 0.3);
+        for second in [tone(440., 0.2, 96_000, 2, 0.3), tone(440., 0.2, FROM, 1, 0.3), tone(440., 0.2, TO, 2, 0.3)] {
+            let [one, two] = [(); 2].map(|()| Arc::<Mutex<Left>>::default());
+            let stages = [
+                stage(first.clone(), TO, Resampling::default()).joining(None, one.clone()),
+                stage(second.clone(), TO, Resampling::default()).joining(Some(one), two),
+            ];
+            let heard = stages.map(|stage| stage.collect::<Vec<_>>());
+            let alone = [&first, &second].map(|song| through(song.clone(), TO, Resampling::default()));
+            assert!(heard == alone);
+        }
+    }
+
+    #[test]
+    fn a_song_that_another_was_to_join_can_be_gone_back_in() {
+        let whole = tone(440., 0.2, FROM, 1, 1.);
+        let half = Duration::from_millis(500);
+        let songs = || {
+            let [one, two] = [(); 2].map(|()| Arc::<Mutex<Left>>::default());
+            let first = stage(whole.clone(), TO, Resampling::default()).joining(None, one.clone());
+            (first, stage(whole.clone(), TO, Resampling::default()).joining(Some(one), two))
+        };
+        let (mut first, second) = songs();
+        assert!(first.by_ref().count() < TO as usize);
+        first.try_seek(half).unwrap();
+        assert_eq!(first.sample_rate().get(), TO);
+        let mut heard: Vec<f32> = first.collect();
+        heard.extend(second);
+        // The song from there on, and the whole of the other.
+        let rest: Vec<f32> = whole.clone().skip(FROM as usize / 2).chain(whole.clone()).collect();
+        assert!(apart(&heard, &through(buffer(FROM, 1, rest), TO, Resampling::default())) < 1e-6);
+
+        // One that is sought in before its first sound begins there by itself.
+        let (first, mut second) = songs();
+        assert!(first.count() < TO as usize);
+        second.try_seek(half).unwrap();
+        let alone: Vec<f32> = whole.clone().skip(FROM as usize / 2).collect();
+        assert!(second.collect::<Vec<_>>() == through(buffer(FROM, 1, alone), TO, Resampling::default()));
+    }
+
+    /// Other settings just before a join are taken up by the next song.
+    #[test]
+    fn a_song_that_joins_takes_up_other_settings() {
+        let whole = tone(1000., 0.5, FROM, 1, 1.);
+        let shared = told(of(Quality::High));
+        let [one, two] = [(); 2].map(|()| Arc::<Mutex<Left>>::default());
+        let halves: Vec<f32> = whole.clone().collect();
+        let (first, second) = halves.split_at(20_000);
+        let song = |part: &[f32]| Resample::new(buffer(FROM, 1, part.to_vec()), TO, shared.clone(), Arc::default());
+        let first = song(first).joining(None, one.clone());
+        let mut second = song(second).joining(Some(one), two);
+        let mut out: Vec<f32> = first.collect();
+        shared.set(&Effects { resampling: of(Quality::Best), ..Effects::default() });
+        settle(&mut second, of(Quality::Best), &mut out);
+        assert!(out.len() < 40_000, "taken up while the song still plays");
+        out.extend(second);
+        assert_no_click(&out, &through(whole, TO, of(Quality::High)), 1000., "over a join");
     }
 
     #[test]

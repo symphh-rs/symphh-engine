@@ -35,7 +35,7 @@ use crate::ahead::{Ahead, Wait};
 use crate::channels::{Crossfeed, Feed, Fit, Surround, carrying};
 use crate::equaliser::{Band, Biquad, MOST, MOST_FILTERS};
 use crate::limiter::{Held, Limit};
-use crate::resample::{LONGEST_SPAN, Layout, Resample, Resampling};
+use crate::resample::{LONGEST_SPAN, Layout, Left, Resample, Resampling};
 use crate::sources::{Arriving, Codec, sniff};
 use crate::stretch::{FASTEST, SLOWEST, Stretch, Tempo, can_keep, tidy_key};
 
@@ -385,11 +385,12 @@ struct Ended {
     filters: Filters,
 }
 
-/// What is left of a song for one that joins it. The stretcher has its own
+/// What is left of a song for one that joins it, by each stage. The stretcher has its own
 /// way for that, see `Tempo`.
 #[derive(Clone)]
 struct Ends {
     filters: Arc<Mutex<Ended>>,
+    converter: Arc<Mutex<Left>>,
     feed: Arc<Mutex<Feed>>,
 }
 
@@ -1644,6 +1645,7 @@ impl Player {
         let (rate, channels) = self.layout;
         let ends = Ends {
             filters: Arc::new(Mutex::new(Ended { layout: (0, 0), filters: Filters::with_room(audio.sound.channels().get()) })),
+            converter: Arc::default(),
             feed: Arc::new(Mutex::new(Feed::new(rate))),
         };
         let processed = Dsp::new(audio.sound, self.shared.clone(), gain);
@@ -1656,7 +1658,8 @@ impl Player {
         tempos.push((self.started.get(), tempo.clone()));
         let jump = Arc::new(Jump::new());
         self.jumps.borrow_mut().push((self.started.get(), jump.clone()));
-        let resampled = Resample::new(processed, rate, self.shared.clone(), layout.clone());
+        let resampled = Resample::new(processed, rate, self.shared.clone(), layout.clone())
+            .joining(ended.as_ref().map(|ends| ends.converter.clone()), ends.converter);
         let channels = rodio::ChannelCount::new(channels).unwrap_or(rodio::ChannelCount::MIN);
         let fitted = Fit::new(resampled, channels, self.shared.clone()).joining(ended.map(|ends| ends.feed), ends.feed);
         let stretched = Stretch::new(fitted, tempo, audio.wait.clone());
@@ -1789,6 +1792,7 @@ impl Player {
 
     /// Line a track up to follow the current one with no gap. In another key than
     /// the songs' own it takes over about a tenth of a second before its first sound.
+    /// Where both are converted to the output's rate it does so some 3 ms before that.
     pub fn queue(&self, audio: Audio, gain_db: f32) {
         let deck = self.active.get();
         self.decks[deck].player.append(self.chain(audio, deck, gain_db, true));
@@ -3720,18 +3724,42 @@ mod tests {
         }
     }
 
+    /// The same for songs at another rate than the output's, as those of a CD are.
+    #[test]
+    fn halves_of_a_resampled_song_join_as_if_they_were_one() {
+        let wave = |i: usize| 0.2 * (std::f32::consts::TAU * 440. * i as f32 / 44_100. + 0.9).sin();
+        let whole: Vec<f32> = (0..66_150).flat_map(|i| [wave(i), -0.5 * wave(i)]).collect();
+        for (effects, key) in [(Effects::default(), 0.), (Effects { crossfeed: Crossfeed::Strong, ..a_shelf() }, 0.), (Effects::default(), 3.)] {
+            let heard = |parts: &[&[f32]]| {
+                let system = System::default();
+                let player = system.player();
+                player.set_effects(&effects);
+                player.set_key(key);
+                player.play(audio(44_100, 2, parts[0].to_vec()), 0., 0.);
+                parts[1..].iter().for_each(|part| player.queue(audio(44_100, 2, part.to_vec()), 0.));
+                let heard = system.hear(72_000);
+                assert!(system.hear(480).iter().all(|sample| *sample == 0.) && player.finished());
+                heard
+            };
+            let (one, two) = whole.split_at(40_001 * 2);
+            let (joined, unbroken) = (heard(&[one, two]), heard(&[&whole]));
+            let most = joined.iter().zip(&unbroken).fold(0f32, |most, (a, b)| most.max((a - b).abs()));
+            assert!(most < 1e-4, "{effects:?}, {key}: {most}");
+        }
+    }
+
     #[test]
     fn a_song_that_another_joins_asks_for_no_room_at_its_end() {
-        for key in [0., 3.] {
+        for (rate, key) in [(RATE, 0.), (RATE, 3.), (96_000, 0.), (96_000, 3.)] {
             let player = player(RATE);
             player.set_key(key);
             player.set_effects(&Effects { crossfeed: Crossfeed::Strong, ..a_shelf() });
             let [mut first, mut second] =
-                [false, true].map(|joined| player.chain(audio(RATE, 2, noise(2, RATE as usize)), 0, 0., joined));
+                [false, true].map(|joined| player.chain(audio(rate, 2, noise(2, rate as usize)), 0, 0., joined));
             first.by_ref().take(RATE as usize / 2).for_each(drop);
             let before = ASKED.get();
             while first.next().is_some() {}
-            assert_eq!(ASKED.get(), before, "{key}");
+            assert_eq!(ASKED.get(), before, "{key} at {rate} Hz");
             assert!(second.next().is_some());
         }
     }
