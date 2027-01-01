@@ -1257,17 +1257,22 @@ impl Together {
         }
     }
 
+    // These two hold here at once, so that they can be pressed again before
+    // the server has answered.
+
     pub fn toggle_shuffle(&mut self) {
-        self.asks.push(Ask::Shuffle(!self.shuffled));
+        self.shuffled = !self.shuffled;
+        self.asks.push(Ask::Shuffle(self.shuffled));
     }
 
     /// Off, then all, then one.
     pub fn cycle_repeat(&mut self) {
-        self.asks.push(Ask::Repeat(match self.repeat {
+        self.repeat = match self.repeat {
             Repeat::Off => Repeat::All,
             Repeat::All => Repeat::One,
             Repeat::One => Repeat::Off,
-        }));
+        };
+        self.asks.push(Ask::Repeat(self.repeat));
     }
 }
 
@@ -1896,6 +1901,22 @@ mod tests {
         trial.it.previous(false, trial.now(6.2));
         trial.it.previous(true, trial.now(9.5));
         assert_eq!(trial.it.asks()[..], [Ask::Current("b1".into()), Ask::Seek(Duration::ZERO)]);
+    }
+
+    #[test]
+    fn repeat_and_shuffle_can_be_pressed_twice_in_a_row() {
+        let mut trial = Trial::inside();
+        trial.it.cycle_repeat();
+        trial.it.cycle_repeat();
+        trial.it.toggle_shuffle();
+        trial.it.toggle_shuffle();
+        assert_eq!(
+            trial.it.asks(),
+            [Ask::Repeat(Repeat::All), Ask::Repeat(Repeat::One), Ask::Shuffle(true), Ask::Shuffle(false)]
+        );
+        // What the server says holds.
+        trial.hear(5., News::Queue(Shared { plays: true, repeat: Repeat::All, ..queue(Reason::Mode, 5., &["a1", "b1", "c1"], 0) }));
+        assert_eq!(trial.it.repeat(), Repeat::All);
     }
 
     #[test]
