@@ -26,11 +26,12 @@
 //!   context before [`player::Player::open`]. cpal asks for them as it opens
 //!   an output, and panics where there are none. Android 8.0 (API 26) is the
 //!   oldest that works.
-//! - **Not call `play` or `seek` on a [`player::Player`] whose output has
-//!   stopped.** They never return then. [`player::Player::output_lost`] tells
-//!   of an output that is gone, though of one that stops without a word only
-//!   after two seconds; an interruption on iOS, such as a call, the app has to
-//!   know of by itself. [`player::Player`] says more.
+//! - **Not call `play` on a [`player::Player`] whose output has stopped.** It
+//!   never returns then, while `seek` gives up after two seconds.
+//!   [`player::Player::output_lost`] tells of an output that is gone, though of
+//!   one that stops without a word only after two seconds; an interruption on
+//!   iOS, such as a call, the app has to know of by itself. [`player::Player`]
+//!   says more.
 
 mod ahead;
 pub mod artist;

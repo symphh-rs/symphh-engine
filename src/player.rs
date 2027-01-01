@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1281,6 +1281,9 @@ enum Ask {
 /// taken for lost. Moving to other headphones takes some of them about a second.
 const STILL: Duration = Duration::from_secs(2);
 
+/// How long an output may take to begin before nothing waits for it any more.
+const BEGIN: Duration = Duration::from_secs(5);
+
 /// How long a closed output may take to give the decks' sounds back.
 const GIVE_BACK: Duration = Duration::from_secs(1);
 
@@ -1290,7 +1293,8 @@ const GIVE_BACK: Duration = Duration::from_secs(1);
 const DECKS: usize = 3;
 
 struct Deck {
-    player: rodio::Player,
+    /// Shared with a seek that waits for the output.
+    player: Arc<rodio::Player>,
     /// The fade from one song to the next.
     fade: Arc<Fade>,
     /// What `fade_to` sets, for a pause and the like. The sound is at both
@@ -1303,7 +1307,7 @@ struct Deck {
 impl Deck {
     fn new(player: rodio::Player) -> Self {
         let fade = || Arc::new(Fade::new());
-        Self { player, fade: fade(), dip: fade(), volume: fade() }
+        Self { player: Arc::new(player), fade: fade(), dip: fade(), volume: fade() }
     }
 
     /// Take out all that is loaded. Waits until the output has read on.
@@ -1312,6 +1316,13 @@ impl Deck {
         if !self.player.empty() {
             self.player.sleep_until_end();
         }
+    }
+}
+
+impl Drop for Deck {
+    /// rodio's player does so as it goes, but a seek may hold it longer.
+    fn drop(&mut self) {
+        self.player.stop();
     }
 }
 
@@ -1385,13 +1396,13 @@ fn keep_output<S>(
 
 /// Plays songs on an output device, one after another or one into the next.
 ///
-/// `play` and `seek` may wait for the output to read on, and where it has
-/// stopped they never return. That is so when the output is lost, which
-/// `output_lost` tells, and on iOS during an interruption such as a call,
-/// which is not reported here and shows only after two seconds: the app has to
-/// know of it by itself. Do not call them then. A call that hangs cannot be
-/// helped from outside, as a `Player` is not `Sync`: no other thread can open
-/// the output again for it.
+/// `play` and `seek` may wait for the output to read on. Where it has stopped,
+/// `seek` gives up after two seconds, and `play` never returns. That is so when
+/// the output is lost, which `output_lost` tells, and on iOS during an
+/// interruption such as a call, which is not reported here and shows only after
+/// two seconds: the app has to know of it by itself. Do not call `play` then.
+/// A call that hangs cannot be helped from outside, as a `Player` is not
+/// `Sync`: no other thread can open the output again for it.
 pub struct Player {
     decks: [Deck; DECKS],
     /// The deck carrying the current track.
@@ -1474,10 +1485,9 @@ impl Player {
 
     /// Whether the device sound went to is gone, headphones pulled out for
     /// one, or the output was closed by `close_output`: nothing is heard or
-    /// moves on until `reopen_output` succeeds. Until then `play` and `seek`
-    /// may wait for ever on the output that stopped, so ask this before
-    /// calling them. A system that moves the sound to another device by itself
-    /// has not lost it.
+    /// moves on until `reopen_output` succeeds. Until then `play` may wait for
+    /// ever on the output that stopped, so ask this before calling it. A system
+    /// that moves the sound to another device by itself has not lost it.
     ///
     /// An output that stops without a word, as PipeWire's does when PipeWire is
     /// started again, counts as lost when it has read nothing for two seconds,
@@ -1518,7 +1528,7 @@ impl Player {
     /// it is. For a pause on a phone: an open output is fed silence, which
     /// costs battery, and which iOS takes for playing, so that the lock screen
     /// goes on offering to pause. Until it is open again the output counts as
-    /// lost, and what `output_lost` says of `play` and `seek` holds.
+    /// lost, and what `output_lost` says of `play` holds.
     ///
     /// Pause first, or the song stands still while the player says it plays.
     pub fn close_output(&self) -> Result<()> {
@@ -1909,6 +1919,10 @@ impl Player {
     /// is done by the output as it reads on, so nobody waits for it here, and
     /// no error is given for a song that cannot be sought in: it stays where
     /// it is.
+    ///
+    /// Any other is waited for, for some milliseconds and as long as a disk
+    /// takes. It is an error if the output is lost, or has read nothing for two
+    /// seconds. The song is then at its new place once there is an output again.
     pub fn seek(&self, to: Duration) -> Result<()> {
         if self.finished() {
             return Err(anyhow!("Nothing is loaded to seek in"));
@@ -1926,8 +1940,29 @@ impl Player {
         }
         // The deck counts in played time by its own speed, which it takes
         // before it seeks.
-        let read = to.div_f32(self.speeds().1);
-        self.deck().player.try_seek(read).map_err(|e| anyhow!("Can't seek in this track: {e}"))
+        self.seek_deck(to.div_f32(self.speeds().1))
+    }
+
+    /// rodio's seek has no end where the output has stopped, so it is waited
+    /// for by a thread of its own. That ends with the next seek, or when the
+    /// output reads on.
+    fn seek_deck(&self, to: Duration) -> Result<()> {
+        let (player, (tell, told)) = (self.deck().player.clone(), channel());
+        std::thread::Builder::new().name("seek".into()).spawn(move || {
+            let _ = tell.send(player.try_seek(to));
+        })?;
+        let since = Instant::now();
+        loop {
+            match told.recv_timeout(Duration::from_millis(10)) {
+                Ok(sought) => return sought.map_err(|e| anyhow!("Can't seek in this track: {e}")),
+                Err(RecvTimeoutError::Disconnected) => return Err(anyhow!("Can't seek in this track")),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let begun = self.reports.borrow().pulse.count() > 0;
+            if self.output_lost() || !begun && since.elapsed() >= BEGIN {
+                return Err(anyhow!("The sound output has stopped"));
+            }
+        }
     }
 
     /// 0.0..=1.0
@@ -3773,6 +3808,53 @@ mod tests {
         });
     }
 
+    /// Carries out `act` on a player whose output has stopped with a song in
+    /// it, and gives what it says and how long it takes, or nothing if it does
+    /// not come back.
+    fn on_a_stopped_output<T: Send + 'static>(
+        act: impl FnOnce(&Player, &System) -> T + Send + 'static,
+    ) -> Option<(T, Duration)> {
+        let (tell, told) = channel();
+        std::thread::spawn(move || {
+            let system = System::default();
+            let player = system.player();
+            player.play(audio(48_000, 2, noise(2, 48_000 * 8)), 0., 0.);
+            system.hear(4_800);
+            let since = std::time::Instant::now();
+            let _ = tell.send((act(&player, &system), since.elapsed()));
+        });
+        told.recv_timeout(Duration::from_secs(10)).ok()
+    }
+
+    #[test]
+    fn a_seek_does_not_wait_for_ever_for_an_output_that_stopped() {
+        let seek = |player: &Player| player.seek(Duration::from_secs(5)).is_err();
+        // Nobody knows that it has.
+        let (refused, took) = on_a_stopped_output(move |player, _| seek(player)).expect("it came back");
+        assert!(refused && took < Duration::from_secs(3), "{took:?}");
+        // It becomes known meanwhile, and known it is not waited for at all.
+        let (refused, took) = on_a_stopped_output(move |player, system| {
+            let system = system.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                system.report(0, rodio::CpalErrorKind::DeviceNotAvailable);
+            });
+            [seek(player), seek(player), seek(player)]
+        })
+        .expect("it came back");
+        assert!(refused == [true; 3] && took < Duration::from_millis(600), "{took:?}");
+        // With the next output all goes on, at the place that was asked for last.
+        let (at, _) = on_a_stopped_output(move |player, system| {
+            seek(player);
+            let _ = player.seek(Duration::from_secs(6));
+            player.reopen_output().unwrap();
+            system.hear(48_000);
+            player.position().as_secs_f32()
+        })
+        .expect("it came back");
+        assert!((at - 7.).abs() < 0.05, "{at}");
+    }
+
     #[test]
     fn a_song_and_the_one_behind_it_carry_on_in_another_output() {
         let start = || {
@@ -3891,7 +3973,7 @@ mod tests {
         let at = player.position();
         player.close_output().unwrap();
         assert_eq!(system.open(), [false], "nothing is open any more");
-        assert!(player.output_lost(), "play and seek would wait on it");
+        assert!(player.output_lost(), "play would wait on it");
         // A second time does no harm, nor does looking after it meanwhile.
         player.close_output().unwrap();
         player.poll();

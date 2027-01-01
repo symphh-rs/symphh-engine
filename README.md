@@ -89,10 +89,11 @@ Four more things to know:
 - On Android, `ndk-context` has to be initialised with the Java VM and the
   app's context before `Player::open()`, or opening the output panics. Android
   8.0 (API 26) is the oldest that works.
-- `Player::play` and `Player::seek` never return on an output that has stopped.
-  Ask `output_lost()` first, and on iOS do not call them during an interruption
-  such as a phone call, which the engine is not told of. `output_lost()` tells
-  of an output that stops without a word only after two seconds.
+- `Player::play` never returns on an output that has stopped, and `Player::seek`
+  gives up after two seconds. Ask `output_lost()` first, and on iOS do not play
+  during an interruption such as a phone call, which the engine is not told of.
+  `output_lost()` tells of an output that stops without a word only after two
+  seconds.
 - A paused player goes on feeding its output silence. A phone should not:
   `Player::close_output()` closes it with everything loaded kept, and
   `reopen_output()` carries on.
