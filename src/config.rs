@@ -634,7 +634,10 @@ fn as_far_as_it_reads(default: &Value, written: &Value, reads: &dyn Fn(&Value) -
                 };
                 let default = whole.get(name).unwrap_or(&Value::Null);
                 let read = as_far_as_it_reads(default, field, &|field| reads(&with(field)));
-                whole.insert(name.clone(), read);
+                // Left out when it does not read and the defaults have nothing under its name.
+                if reads(&with(&read)) {
+                    whole.insert(name.clone(), read);
+                }
             }
             Value::Object(whole)
         }
@@ -1250,6 +1253,24 @@ mod tests {
         let (read, left_out) = settings_from(r#"{"theme":"dark","playback":{"speed":null,"crossfade":2,"effects":null}}"#);
         assert!(left_out);
         assert_eq!((read.theme, read.playback), (ThemeChoice::Dark, Playback { crossfade: 2., ..Playback::default() }));
+    }
+
+    #[test]
+    fn an_odd_value_under_a_name_the_defaults_do_not_have_costs_only_itself() {
+        #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+        #[serde(default)]
+        struct Saved {
+            by_name: std::collections::BTreeMap<String, u32>,
+            last: u32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            place: Option<u32>,
+            zoom: u32,
+        }
+        let written = serde_json::json!({"by_name": {"a": "loud", "b": 2}, "last": 3, "place": "left", "zoom": 4});
+        let defaults = serde_json::to_value(Saved::default()).unwrap();
+        let read = as_far_as_it_reads(&defaults, &written, &|value| Saved::deserialize(value).is_ok());
+        let wanted = Saved { by_name: [("b".to_string(), 2)].into(), last: 3, place: None, zoom: 4 };
+        assert_eq!(Saved::deserialize(&read).unwrap(), wanted);
     }
 
     #[test]
