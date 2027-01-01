@@ -2276,6 +2276,20 @@ mod tests {
         }
     }
 
+    /// Nor is what the filters held of the old place, when one is sought.
+    #[test]
+    fn a_seek_in_the_middle_of_a_change_brings_nothing_along() {
+        let song = tone_at(RATE, 50., 1).chain(std::iter::repeat_n(0., RATE as usize)).collect();
+        let shared: Arc<Shared> = Arc::default();
+        shared.set(&ten_bands(true, 9.));
+        let mut dsp = Dsp::new(audio(RATE, 1, song).samples(), shared.clone(), gain(0.));
+        dsp.by_ref().take(RATE as usize / 2).for_each(drop);
+        shared.set(&ten_bands(false, 9.));
+        assert!(dsp.by_ref().take(RATE as usize / 100).any(|x| x != 0.));
+        dsp.try_seek(Duration::from_millis(1_500)).unwrap();
+        assert!(dsp.all(|x| x == 0.), "silence is silent");
+    }
+
     /// Counts how often each thread asks for room in memory or gives it back,
     /// which the audio thread is not to do: it may have to wait for that.
     struct Counting;
@@ -2388,6 +2402,25 @@ mod tests {
             let (silent, first) = from_its_first_sound(heard.take(9_600), 2_400);
             assert!(silent <= 480 && first.len() == 4_800 && first.iter().all(|x| *x == 0.5), "{silent}, {:?}", first.get(..4));
         }
+    }
+
+    /// However the last one was left: on its way down for a pause, in the
+    /// middle of a blend, or while the volume was changing.
+    #[test]
+    fn a_song_begins_at_its_full_level() {
+        let system = System::default();
+        let player = system.player();
+        player.play(level(0.5, 0.5, 9), 0., 0.);
+        system.hear(4_800);
+        player.play(level(0.5, 0.5, 9), 0., 5.);
+        system.hear(4_800);
+        player.fade_to(0., 0.1);
+        player.set_volume(0.5);
+        player.stop();
+        system.hear(4_800);
+        player.play(level(0.5, 0.5, 9), 0., 0.);
+        let (_, first) = from_its_first_sound(system.hear(4_800).into_iter(), 2_400);
+        assert!(first.len() == 4_800 && first.iter().all(|x| *x == 0.25), "{:?}", first.get(..4));
     }
 
     #[test]
@@ -3432,6 +3465,25 @@ mod tests {
             let after: Vec<f32> = system.hear(48_000).into_iter().step_by(2).collect();
             let tones = [30., 40., 50.].map(|hz| (tone_level(&after, 48_000, hz) * 100.).round());
             assert_eq!(tones, [20., 0., 0.], "only the new one is left");
+        }
+    }
+
+    #[test]
+    fn the_quieter_of_two_songs_gives_way_and_the_louder_one_fades_on() {
+        // The first is on the left, the second on the right.
+        for (at, gone) in [(14_400, 1), (33_600, 0)] {
+            let system = System::default();
+            let player = system.player();
+            player.play(level(0.5, 0., 9), 0., 0.);
+            system.hear(24_000);
+            player.play(level(0., 0.5, 9), 0., 1.);
+            system.hear(at);
+            player.play(level(0., 0., 9), 0., 1.);
+            let out = system.hear(9_600);
+            let side = |n: usize| -> Vec<f32> { out.iter().skip(n).step_by(2).copied().collect() };
+            let (gone, stays) = (side(gone), side(1 - gone));
+            assert!(gone[0] > 0.14 && gone[1_440..].iter().all(|x| *x == 0.), "gone in 30 ms");
+            assert!((stays[9_599] - 0.25).abs() < 0.01, "0.2 s down from 0.35: {}", stays[9_599]);
         }
     }
 
