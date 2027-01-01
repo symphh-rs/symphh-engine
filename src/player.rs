@@ -1386,6 +1386,8 @@ pub struct Player {
     tempos: RefCell<Vec<(u64, Arc<Tempo>)>>,
     /// Where each song is to jump, by its number.
     jumps: RefCell<Vec<(u64, Arc<Jump>)>>,
+    /// Whether all was stopped since the last song was put on.
+    stopped: Cell<bool>,
     /// How many seconds the sound takes for a skip and for a jump.
     cuts: Cell<(f32, f32)>,
     /// The speed that is asked for, and whether songs keep their pitch at it.
@@ -1498,6 +1500,7 @@ impl Player {
             waits: RefCell::default(),
             tempos: RefCell::default(),
             jumps: RefCell::default(),
+            stopped: Cell::new(false),
             cuts: Cell::new((0., 0.)),
             speed: Cell::new(1.),
             keep_pitch: Cell::new(true),
@@ -1560,8 +1563,11 @@ impl Player {
     /// Without a crossfade it begins once the old one is down, where `set_cuts`
     /// has given that some time. Until its first sound it is at its beginning.
     pub fn play(&self, audio: Audio, gain_db: f32, crossfade: f32) {
-        let blend = crossfade > 0. && !self.finished() && !self.deck().player.is_paused();
         let sounds = |deck: &Deck| !deck.player.empty() && !deck.player.is_paused();
+        // The last song may be over while the one before it still fades out.
+        let stopped = self.stopped.replace(false);
+        let fades_out = !stopped && self.deck().player.empty() && self.decks.iter().any(sounds);
+        let blend = crossfade > 0. && (fades_out || !self.finished() && !self.deck().player.is_paused());
         let (skip, _) = self.cuts.get();
         let mut silence = 0.;
         if blend {
@@ -1776,6 +1782,7 @@ impl Player {
     }
 
     pub fn stop(&self) {
+        self.stopped.set(true);
         for deck in &self.decks {
             deck.player.stop();
         }
@@ -1791,6 +1798,7 @@ impl Player {
         if skip == 0. || self.deck().player.is_paused() {
             return self.stop();
         }
+        self.stopped.set(true);
         self.go_down(skip);
         self.tempos.borrow_mut().clear();
         self.jumps.borrow_mut().clear();
@@ -3876,6 +3884,54 @@ mod tests {
             assert!(gone[0] > 0.14 && gone[1_440..].iter().all(|x| *x == 0.), "gone in 30 ms");
             assert!((stays[9_599] - 0.25).abs() < 0.01, "0.2 s down from 0.35: {}", stays[9_599]);
         }
+    }
+
+    /// A song shorter than the blend it came in with, and then the next one.
+    #[test]
+    fn a_song_that_still_fades_out_is_not_cut_off_when_the_one_after_it_has_ended() {
+        for skip in [0., 0.1] {
+            let system = System::default();
+            let player = system.player();
+            player.set_cuts(skip, skip);
+            player.play(hum(50., 9), 0., 0.);
+            let mut out = system.hear(24_240);
+            player.play(hum(40., 1), 0., 2.);
+            out.extend(system.hear(52_800));
+            assert!(player.finished() && busy(&player) == 1, "only the first one sounds");
+            player.play(hum(30., 9), 0., 1.);
+            let blend = system.hear(9_600);
+            let left: Vec<f32> = blend.iter().step_by(2).copied().collect();
+            assert!(tone_level(&left, 48_000, 50.) > 0.05, "it fades on: {}", tone_level(&left, 48_000, 50.));
+            out.extend(blend);
+            out.extend(system.hear(48_000));
+            assert_no_click(&out, 48_000, 2, "a short song between two");
+            assert_eq!((busy(&player), player.loaded()), (1, 1));
+            assert_at(&player, 1.2, 0.01);
+        }
+    }
+
+    #[test]
+    fn a_song_after_a_stop_does_not_blend_with_what_was_stopped() {
+        let system = System::default();
+        let player = system.player();
+        let done = AtomicBool::new(false);
+        player.play(level(0.5, 0., 9), 0., 0.);
+        system.hear(24_000);
+        player.play(level(0.5, 0., 1), 0., 2.);
+        system.hear(52_800);
+        assert!(player.finished() && busy(&player) == 1);
+        player.stop();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    system.hear(48);
+                }
+            });
+            player.play(level(0., 0.5, 30), 0., 1.);
+            done.store(true, Ordering::Relaxed);
+        });
+        system.hear(480);
+        assert!(system.hear(480).iter().skip(1).step_by(2).all(|right| *right == 0.5), "it begins at its level");
     }
 
     #[test]
