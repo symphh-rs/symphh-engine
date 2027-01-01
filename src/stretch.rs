@@ -455,8 +455,9 @@ impl<S: rodio::Source> Raw<S> {
     }
 
     /// Put `frames` from `from` on into `out`, for the stretcher: it refuses
-    /// what is not a number. Before its beginning and after its end the song is
-    /// silence, or `mirrored` there.
+    /// what is not a number. After its end the song is mirrored, as its key can
+    /// still be changed when that has been heard. Before its beginning it is
+    /// silence, or `mirrored` as well.
     fn copy(&mut self, from: i64, frames: usize, mirrored: bool, out: &mut Vec<f32>) {
         let to = from + frames as i64;
         self.read_to(if mirrored { to.max(-from) } else { to.max(0) } as u64);
@@ -466,7 +467,7 @@ impl<S: rodio::Source> Raw<S> {
             if mirrored && frame < 0 {
                 frame = -1 - frame;
             }
-            if mirrored && frame >= end && end > 0 {
+            if frame >= end && end > 0 {
                 // A very short one goes back and forth.
                 frame %= 2 * end;
                 frame = frame.min(2 * end - 1 - frame);
@@ -1401,6 +1402,26 @@ mod tests {
         for (from, to) in [((1., 6.), (1., 0.)), ((0.25, -2.), (4., -6.)), ((1., -6.), (0.25, 2.)), ((1., 2.), (4., 2.))] {
             // So many milliseconds before its end.
             for change in [20., 10., 6., 4., 3., 2., 1.] {
+                let (mut stage, tempo) = in_key(ends_high(RATE, 24_000), from.0, from.1);
+                let mut sound = Vec::new();
+                for sample in stage.by_ref() {
+                    sound.push(sample);
+                    if tempo.place().as_secs_f64() * 1e3 > 500. - change {
+                        tempo.set(to.0, to.1);
+                    }
+                }
+                let step = longest_step(&left(&sound));
+                assert!(step < no_click(RATE), "{from:?} to {to:?}, {change} ms before the end: {step}");
+                assert_eq!(tempo.place().as_millis(), 500);
+            }
+        }
+    }
+
+    /// By then the stretcher has heard what comes after the song.
+    #[test]
+    fn a_song_that_leaves_its_own_key_near_its_end_makes_no_click() {
+        for (from, to) in [((0.5, 0.), (0.5, 2.)), ((1.25, 0.), (1., 1.)), ((1.5, 0.), (1.5, 3.)), ((2., 0.), (2., -4.))] {
+            for change in (1..50).map(|n| n as f64 * 2.) {
                 let (mut stage, tempo) = in_key(ends_high(RATE, 24_000), from.0, from.1);
                 let mut sound = Vec::new();
                 for sample in stage.by_ref() {
