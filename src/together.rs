@@ -1222,7 +1222,24 @@ impl Together {
 
     // ---- What the person wants -----------------------------------------
     //
-    // All of it is for the whole group.
+    // All of it is for the whole group, and there is nobody to ask while the
+    // line is down.
+
+    /// Whether the server can be asked. Says so where not.
+    fn is_reached(&mut self) -> bool {
+        if self.is_lost() {
+            self.notices.push(Notice::NotDone);
+        }
+        !self.is_lost()
+    }
+
+    fn want(&mut self, ask: Option<Ask>) {
+        if let Some(ask) = ask
+            && self.is_reached()
+        {
+            self.asks.push(ask);
+        }
+    }
 
     pub fn play(&mut self, now: Instant) {
         let rested = std::mem::take(&mut self.rests);
@@ -1230,14 +1247,18 @@ impl Together {
         if self.over {
             // Where it stands there is nothing to go on with.
             let next = self.at.and_then(|at| self.queue.get(at + 1)).or(self.entry());
-            self.asks.extend(next.map(|entry| Ask::Current(entry.id.clone())));
+            self.want(next.map(|entry| Ask::Current(entry.id.clone())));
         } else if !(rested && self.goes) {
-            self.asks.push(Ask::Play);
+            self.want(Some(Ask::Play));
         }
         self.minded = self.minded.max(now);
     }
 
     pub fn pause(&mut self, now: Instant) {
+        if self.is_lost() {
+            self.rest();
+            return;
+        }
         self.hushed = Some(now);
         self.asks.push(Ask::Pause);
     }
@@ -1260,15 +1281,13 @@ impl Together {
     }
 
     pub fn seek(&mut self, to: Duration) {
-        match self.entry().filter(|_| self.over) {
-            Some(entry) => self.asks.push(Ask::Current(entry.id.clone())),
-            None => self.asks.push(Ask::Seek(to)),
-        }
+        let again = self.entry().filter(|_| self.over).map(|entry| Ask::Current(entry.id.clone()));
+        self.want(Some(again.unwrap_or(Ask::Seek(to))));
     }
 
     /// Go to a place in the queue.
     pub fn go_to(&mut self, place: usize) {
-        self.asks.extend(self.queue.get(place).map(|entry| Ask::Current(entry.id.clone())));
+        self.want(self.queue.get(place).map(|entry| Ask::Current(entry.id.clone())));
     }
 
     /// Go to the next song, and round at the end. Pressed again before the
@@ -1309,7 +1328,7 @@ impl Together {
         let on = self.entry().map(|entry| entry.id.clone());
         self.aim = Some((to, now));
         match (plain, on) {
-            (Some(ask), Some(on)) => self.asks.push(ask(on)),
+            (Some(ask), Some(on)) => self.want(Some(ask(on))),
             _ => self.go_to(to),
         }
     }
@@ -1329,7 +1348,9 @@ impl Together {
         let all = songs.len();
         songs.truncate(QUEUED_AT_MOST.saturating_sub(self.queue.len()));
         let left_out = all - songs.len();
-        if let Some(song) = songs.first().cloned() {
+        if let Some(song) = songs.first().cloned()
+            && self.is_reached()
+        {
             self.wishes.push_back(Wish { when: now, song, next, play });
             self.asks.push(Ask::Add { songs, next });
         }
@@ -1341,7 +1362,7 @@ impl Together {
 
     /// Move a song to another place in the queue.
     pub fn move_to(&mut self, from: usize, to: usize) {
-        if from == to || from.max(to) >= self.queue.len() {
+        if from == to || from.max(to) >= self.queue.len() || !self.is_reached() {
             return;
         }
         let on = self.entry().cloned();
@@ -1355,7 +1376,7 @@ impl Together {
 
     /// Take a song out of the queue. The playing one stays.
     pub fn remove(&mut self, place: usize) {
-        if self.at == Some(place) || place >= self.queue.len() {
+        if self.at == Some(place) || place >= self.queue.len() || !self.is_reached() {
             return;
         }
         let mut queue = self.queue.clone();
@@ -1368,12 +1389,18 @@ impl Together {
     // the server has answered.
 
     pub fn toggle_shuffle(&mut self) {
+        if !self.is_reached() {
+            return;
+        }
         self.shuffled = !self.shuffled;
         self.asks.push(Ask::Shuffle(self.shuffled));
     }
 
     /// Off, then all, then one.
     pub fn cycle_repeat(&mut self) {
+        if !self.is_reached() {
+            return;
+        }
         self.repeat = match self.repeat {
             Repeat::Off => Repeat::All,
             Repeat::All => Repeat::One,
@@ -2185,6 +2212,40 @@ mod tests {
         assert_eq!(trial.run(30.1, 30.3), [Step::Hold(s(39.3))]);
         assert_eq!(trial.it.asks(), [Trial::ready("a1", 30.2, 39.3)]);
         assert!(!trial.it.is_lost());
+    }
+
+    #[test]
+    fn without_a_line_pause_is_for_oneself_and_nothing_else_is_promised() {
+        let mut trial = Trial::inside();
+        trial.run(0.8, 5.);
+        trial.hear(5., News::Lost);
+        trial.it.pause(trial.now(6.));
+        assert!(!trial.it.is_going());
+        assert!(matches!(trial.run(6., 20.)[..], [Step::Hold(_)]), "and it stays so");
+        // Play is for coming back in, as the others play on.
+        trial.it.play(trial.now(20.));
+        assert!(trial.it.is_going() && matches!(trial.go(20.), Step::Start { .. }));
+        assert!(trial.it.notices().is_empty());
+        let asks: [fn(&mut Together, Instant); 4] = [
+            |it, now| it.next(now),
+            |it, _| it.seek(s(3.)),
+            |it, _| it.move_to(0, 2),
+            |it, _| it.toggle_shuffle(),
+        ];
+        for ask in asks {
+            ask(&mut trial.it, trial.began);
+            assert_eq!(trial.it.notices(), [Notice::NotDone]);
+        }
+        trial.it.add(vec!["d".into()], false, trial.now(21.));
+        assert_eq!(trial.it.notices(), [Notice::NotDone]);
+        assert!(trial.it.asks().is_empty());
+        assert_eq!((ids(&trial).as_str(), trial.it.is_shuffled()), ("a1 b1 c1", false), "nothing looks as if it were done");
+        // Silent here when the line is back, it does not hold the others up.
+        trial.it.pause(trial.now(22.));
+        trial.hear(23., News::Connected);
+        trial.it.asks();
+        trial.hear(23., News::Joined(group(State::Playing, &["sam", "me"])));
+        assert_eq!(trial.it.asks(), [Ask::IgnoreWait(true)]);
     }
 
     #[test]

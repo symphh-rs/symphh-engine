@@ -314,7 +314,7 @@ fn listen(mut line: WebSocket<Wire>, source_id: &str, state: &Standing, tell: &S
             }
             Ok(Message::Close(_)) => bail!("the server has closed it"),
             Ok(_) => heard = Instant::now(),
-            Err(tungstenite::Error::Io(err)) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(tungstenite::Error::Io(err)) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
             Err(err) => return Err(err.into()),
         }
         let slept = looked.elapsed() > ASLEEP;
