@@ -589,7 +589,8 @@ impl Settings {
 }
 
 /// The settings as saved. What cannot be read of them has its default, and
-/// the file as it was is kept under another name (see `set_aside`).
+/// the file as it was is kept under another name (see `set_aside`), which
+/// `unread_files` tells.
 pub fn load_settings() -> Settings {
     let Ok(dir) = config_dir() else { return Settings::default() };
     let path = dir.join("settings.json");
@@ -597,7 +598,7 @@ pub fn load_settings() -> Settings {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Settings::default(),
         Err(err) => {
-            log::warn!("the default settings are used: {err:#}");
+            tell(Unread { path, partly: false, kept: Err(format!("{err:#}")) });
             return Settings::default();
         }
     };
@@ -606,14 +607,12 @@ pub fn load_settings() -> Settings {
     let (settings, left_out) = settings_from(text);
     if left_out {
         // Where some could be read the file stays, as it still holds those.
-        let kept = if fields(text).is_some() { copy_aside(&path, &bytes) } else { set_aside(&path) };
-        match kept {
-            Ok(kept) => log::warn!("not all settings could be read; the file as it was is {}", kept.display()),
-            Err(err) => {
-                log::warn!("not all settings could be read, and {} could not be kept: {err}", path.display());
-                note(&path, false);
-            }
+        let partly = fields(text).is_some();
+        let kept = if partly { copy_aside(&path, &bytes) } else { set_aside(&path) };
+        if kept.is_err() {
+            note(&path, false);
         }
+        tell(Unread { path, partly, kept: kept.map_err(|err| err.to_string()) });
     }
     settings
 }
@@ -689,6 +688,41 @@ fn note(path: &Path, read: bool) {
     }
 }
 
+/// One of our files that could not be read, or not all of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unread {
+    /// Where it was looked for.
+    pub path: PathBuf,
+    /// Some of it was read, and is used.
+    pub partly: bool,
+    /// Where the file as it was is kept. Or why it is not: it is then still
+    /// in its own place, and nothing is saved over it.
+    pub kept: Result<PathBuf, String>,
+}
+
+/// Those that `unread_files` has yet to tell.
+static TO_TELL: Mutex<Vec<Unread>> = Mutex::new(Vec::new());
+
+/// Which files `load_settings`, `load_session` and `load_history` could not
+/// read, each once, since this was last asked: so that an app can tell the
+/// person, as these give no error themselves.
+pub fn unread_files() -> Vec<Unread> {
+    std::mem::take(&mut TO_TELL.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Log it, and keep it for `unread_files`.
+fn tell(unread: Unread) {
+    let what = if unread.partly { "not all of it could be read" } else { "it could not be read" };
+    match &unread.kept {
+        Ok(kept) => log::warn!("{}: {what}; as it was it is {}", unread.path.display(), kept.display()),
+        Err(why) => log::warn!("{}: {what}, and nothing is saved over it: {why}", unread.path.display()),
+    }
+    let mut to_tell = TO_TELL.lock().unwrap_or_else(PoisonError::into_inner);
+    // Read once more before anyone asked, it is still one thing to tell.
+    to_tell.retain(|other| other.path != unread.path);
+    to_tell.push(unread);
+}
+
 /// What is in one of our files, or `None` when there is none yet.
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     let read = match std::fs::read(path) {
@@ -735,11 +769,11 @@ fn load_or_begin<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
     let Ok(dir) = config_dir() else { return T::default() };
     let path = dir.join(name);
     load(&path).unwrap_or_else(|err| {
-        match err.is::<Broken>().then(|| set_aside(&path)) {
-            Some(Ok(kept)) => log::warn!("{err:#}; it is kept as {}", kept.display()),
-            Some(Err(why)) => log::warn!("{err:#}, and could not be set aside: {why}"),
-            None => log::warn!("{err:#}"),
-        }
+        let kept = match err.is::<Broken>() {
+            true => set_aside(&path).map_err(|err| err.to_string()),
+            false => Err(format!("{err:#}")),
+        };
+        tell(Unread { path, partly: false, kept });
         T::default()
     })
 }
@@ -819,7 +853,8 @@ pub struct Session {
 }
 
 /// What was playing, or nothing where that cannot be read. Then nothing is
-/// saved over the file, and a damaged one is set aside.
+/// saved over the file, and a damaged one is set aside, which `unread_files`
+/// tells.
 pub fn load_session() -> Session {
     load_or_begin("session.json")
 }
@@ -928,7 +963,8 @@ pub fn save_collections(collections: &Collections) -> Result<()> {
 }
 
 /// What was played on this computer, or an empty record where that cannot be
-/// read. Then nothing is saved over the file, and a damaged one is set aside.
+/// read. Then nothing is saved over the file, and a damaged one is set aside,
+/// which `unread_files` tells.
 pub fn load_history() -> History {
     load_or_begin("history.json")
 }
@@ -1283,6 +1319,52 @@ mod tests {
                 }
             }
             assert_eq!(names(dir).len(), 2 + 2 * 4);
+        });
+    }
+
+    /// What `unread_files` tells of those in `dir`, by their names there.
+    fn told(dir: &Path) -> Vec<(String, bool, Option<String>)> {
+        let name = |path: &Path| path.strip_prefix(dir).unwrap().to_str().unwrap().to_string();
+        let of_ours = unread_files().into_iter().filter(|unread| unread.path.starts_with(dir));
+        of_ours.map(|unread| (name(&unread.path), unread.partly, unread.kept.ok().map(|kept| name(&kept)))).collect()
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_is_told_of_once() {
+        in_a_folder("told", |dir| {
+            // None there yet, and all well: nothing to tell.
+            for _ in 0..2 {
+                (load_settings(), load_session(), load_history());
+                assert_eq!(told(dir), []);
+                save_settings(&Settings::default()).unwrap();
+                save_session(&Session::default()).unwrap();
+                save_history(&History::default()).unwrap();
+            }
+            let kept = |name: &str| Some(format!("{name}.broken"));
+            let all = ["settings.json", "session.json", "history.json"];
+            for name in all {
+                std::fs::write(dir.join(name), "{\"odd").unwrap();
+            }
+            // The apps read the settings more than once as they start.
+            (load_settings(), load_settings(), load_session(), load_history());
+            assert_eq!(told(dir), all.map(|name| (name.to_string(), false, kept(name))));
+            assert_eq!(told(dir), [], "it has been told");
+            // Some of the settings are in use, and the file is still there.
+            std::fs::write(dir.join("settings.json"), PARTLY_ODD).unwrap();
+            (load_settings(), load_settings());
+            assert_eq!(told(dir), [("settings.json".into(), true, Some("settings.json.broken-2".into()))]);
+            // The disk would not give them: they are where they were, and it says why.
+            for name in all {
+                let _ = std::fs::remove_file(dir.join(name));
+                std::fs::create_dir(dir.join(name)).unwrap();
+            }
+            (load_settings(), load_session(), load_history());
+            let unread: Vec<Unread> = unread_files().into_iter().filter(|unread| unread.path.starts_with(dir)).collect();
+            assert_eq!(unread.len(), 3);
+            for (unread, name) in unread.into_iter().zip(all) {
+                let why = unread.kept.unwrap_err();
+                assert!(unread.path == dir.join(name) && why.contains(name) && !unread.partly, "{why}");
+            }
         });
     }
 
