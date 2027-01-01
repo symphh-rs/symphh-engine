@@ -518,6 +518,8 @@ pub struct Together {
     lost: Option<Instant>,
     minded: Instant,
     group: Option<Group>,
+    /// Who has left since the server last listed its groups.
+    left: Vec<String>,
     end: Option<End>,
 
     queue: Vec<Entry>,
@@ -588,6 +590,7 @@ impl Together {
             lost: None,
             minded: now,
             group: None,
+            left: Vec::new(),
             end: None,
             queue: Vec::new(),
             at: None,
@@ -734,9 +737,13 @@ impl Together {
     /// told there more exactly than by who comes and goes.
     pub fn seen(&mut self, groups: &[Group]) {
         let Some(own) = &mut self.group else { return };
-        if let Some(group) = groups.iter().find(|group| group.source_id == own.source_id && group.id == own.id) {
-            own.people.clone_from(&group.people);
-        }
+        let Some(group) = groups.iter().find(|group| group.source_id == own.source_id && group.id == own.id) else { return };
+        // The list may be quicker than the word that somebody came. One who
+        // has just left is still in it with another device.
+        let new = group.people.iter().filter(|name| !own.people.contains(name) && !self.left.contains(name));
+        self.notices.extend(new.cloned().map(Notice::Came));
+        own.people.clone_from(&group.people);
+        self.left.clear();
     }
 
     // ---- What is heard -------------------------------------------------
@@ -757,6 +764,7 @@ impl Together {
             News::Went(name) => {
                 let Some(group) = &mut self.group else { return };
                 group.people.retain(|other| *other != name);
+                self.left.push(name.clone());
                 self.notices.push(Notice::Went(name));
             }
             // Before one is in, it is about a group one was in earlier.
@@ -997,11 +1005,11 @@ impl Together {
         if self.rests || self.hushed.is_some() {
             return if here.sound == Sound::Playing { Step::Hold(here.at) } else { Step::Keep };
         }
-        if self.clock.now(now).is_none() {
-            return Step::Keep;
-        }
         if self.owed.is_some_and(|owed| owed.told.is_none() && now.saturating_duration_since(owed.since) >= HOLDS_UP) {
             self.have_them_go_on();
+        }
+        if self.clock.now(now).is_none() {
+            return Step::Keep;
         }
         let place = self.place(now);
         if !here.length.is_zero() && place >= here.length && !(on && here.sound == Sound::Playing) {
@@ -1761,7 +1769,33 @@ mod tests {
         assert_eq!(trial.it.others(), ["noor", "sam"]);
     }
 
+    #[test]
+    fn whoever_is_first_seen_in_the_list_is_told_of_too() {
+        let mut trial = Trial::inside();
+        trial.it.seen(&[group(State::Playing, &["sam", "me", "noor"])]);
+        // What the line has to say of it comes a moment later.
+        trial.hear(5., News::Came("noor".into()));
+        assert_eq!(trial.it.notices(), [Notice::Came("noor".into())]);
+        // One who is in it twice has left with one device only.
+        trial.hear(6., News::Went("noor".into()));
+        trial.it.seen(&[group(State::Playing, &["sam", "me", "noor"])]);
+        assert_eq!(trial.it.notices(), [Notice::Went("noor".into())]);
+        assert_eq!(trial.it.others(), ["sam", "noor"]);
+    }
+
     // ---- Waiting for somebody ----
+
+    #[test]
+    fn nobody_is_held_up_by_one_who_is_not_told_the_time() {
+        let mut trial = Trial::new(Way::Join("g".into()));
+        trial.it.clock = Clock::new(trial.began);
+        trial.hear(0., News::Connected);
+        trial.hear(0., News::Joined(group(State::Playing, &["sam", "me"])));
+        trial.hear(0., News::Queue(queue(Reason::New, -9., &["a1"], 0)));
+        trial.it.asks();
+        trial.run(0., 6.);
+        assert_eq!(trial.it.asks(), [Ask::IgnoreWait(true)]);
+    }
 
     #[test]
     fn the_others_are_held_up_for_five_seconds_at_most() {
