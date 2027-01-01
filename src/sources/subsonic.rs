@@ -99,13 +99,18 @@ impl std::fmt::Display for Missing {
 impl std::error::Error for Missing {}
 
 /// What a server says to a call it does not have, as an older one does not have
-/// the newer ones. Holds what is said about it.
+/// the newer ones.
 #[derive(Debug)]
-struct NoSuchCall(String);
+struct NoSuchCall {
+    /// What is said about it.
+    said: String,
+    /// Whether nothing else can be meant.
+    sure: bool,
+}
 
 impl std::fmt::Display for NoSuchCall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.said)
     }
 }
 
@@ -168,7 +173,7 @@ impl Client {
             .map_err(|e| {
                 let said = format!("Could not reach {}: {e}", self.base);
                 match e {
-                    ureq::Error::StatusCode(404 | 410 | 501) => anyhow::Error::new(NoSuchCall(said)),
+                    ureq::Error::StatusCode(404 | 410 | 501) => anyhow::Error::new(NoSuchCall { said, sure: true }),
                     _ => anyhow!(said),
                 }
             })?
@@ -333,10 +338,11 @@ impl Client {
 
     /// Lyrics as LRC-style text (timed when the server has timings), or `None`
     /// when the server has none. Not to get an answer is an error.
-    /// Uses OpenSubsonic's `getLyricsBySongId`; older servers have no lyrics.
+    /// Uses OpenSubsonic's `getLyricsBySongId`; servers without it have no lyrics.
     pub fn lyrics(&self, song_id: &str) -> Result<Option<String>> {
+        let without = |no: &NoSuchCall| no.sure || self.does_without("songLyrics");
         let response = match self.get_json("getLyricsBySongId", &[("id", song_id)]) {
-            Err(err) if err.is::<Missing>() || err.is::<NoSuchCall>() => return Ok(None),
+            Err(err) if err.is::<Missing>() || err.downcast_ref().is_some_and(without) => return Ok(None),
             answer => answer?,
         };
         // A song can have several, in other languages or without times.
@@ -359,6 +365,13 @@ impl Client {
             })
             .collect();
         Ok(Some(text.join("\n")))
+    }
+
+    /// Whether the server's list of what it has of OpenSubsonic is without this
+    /// extension. False if it gives no such list.
+    fn does_without(&self, extension: &str) -> bool {
+        let list = self.get_json("getOpenSubsonicExtensions", &[]).ok().and_then(|response| response.extensions);
+        list.is_some_and(|list| !list.iter().any(|has| has.name == extension))
     }
 
     pub fn cover(&self, cover_id: &str) -> Result<Vec<u8>> {
@@ -402,6 +415,8 @@ struct Response {
     /// Taken as it comes, as all answers are read with this.
     #[serde(rename = "openSubsonic", default)]
     open_subsonic: serde_json::Value,
+    #[serde(rename = "openSubsonicExtensions")]
+    extensions: Option<Vec<Extension>>,
     #[serde(rename = "searchResult3")]
     search_result3: Option<SearchResult>,
     #[serde(rename = "lyricsList")]
@@ -413,6 +428,12 @@ struct Response {
     music_folders: Option<MusicFolders>,
     #[serde(rename = "artistInfo2")]
     artist_info2: Option<ArtistInfo>,
+}
+
+/// Something OpenSubsonic added that not every such server has.
+#[derive(Deserialize)]
+struct Extension {
+    name: String,
 }
 
 /// What the server knows about an artist from elsewhere (Navidrome asks Last.fm).
@@ -667,8 +688,9 @@ fn parse_response(text: &str) -> Result<Response> {
             40 | 41 => anyhow!("Wrong username or password."),
             70 => anyhow::Error::new(Missing),
             // There is no code for a call it does not know: it is "a generic
-            // error" to some, and "server must upgrade" to others.
-            0 | 30 if response.open_subsonic != true => anyhow::Error::new(NoSuchCall(said)),
+            // error" to some, and "server must upgrade" to others. A server
+            // with calls of OpenSubsonic can mean any trouble by the first.
+            0 | 30 => anyhow::Error::new(NoSuchCall { said, sure: code == 30 || response.open_subsonic != true }),
             _ => anyhow!(said),
         });
     }
@@ -986,6 +1008,36 @@ mod tests {
         for none in nones {
             let server = StandIn::start(none.clone());
             assert_eq!(client_of(&server.base).lyrics("s1").unwrap(), None, "{none}");
+        }
+    }
+
+    /// An OpenSubsonic server that does without the call for lyrics, which is
+    /// one of its additions and not asked of every server.
+    #[test]
+    fn a_server_that_does_without_lyrics_has_none() {
+        let refusal = |code: u32| {
+            StandIn::json(&format!(
+                r#"{{"subsonic-response":{{"status":"failed","openSubsonic":true,"error":{{"code":{code},"message":"no"}}}}}}"#
+            ))
+        };
+        let serving = |code: u32, extensions: Option<&str>| {
+            let extensions = extensions.map_or("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(), |list| {
+                StandIn::json(&format!(
+                    r#"{{"subsonic-response":{{"status":"ok","openSubsonic":true,"openSubsonicExtensions":[{list}]}}}}"#
+                ))
+            });
+            let refusal = refusal(code);
+            StandIn::answering(move |request| if request.contains("getOpenSubsonicExtensions") { extensions.clone() } else { refusal.clone() })
+        };
+        let other = r#"{"name":"formPost","versions":[1]}"#;
+        let lyrics = r#"{"name":"formPost","versions":[1]},{"name":"songLyrics","versions":[1]}"#;
+        // It says so by asking for a newer server, or its list is without it.
+        for server in [serving(30, None), serving(30, Some(other)), serving(0, Some(other)), serving(0, Some(""))] {
+            assert_eq!(client_of(&server.base).lyrics("s1").unwrap(), None, "{:?}", server.asked_for());
+        }
+        // It has the call, or nobody knows: then it failed, and is asked again the next time.
+        for server in [serving(0, Some(lyrics)), serving(0, None), serving(40, Some(other)), serving(10, Some(other))] {
+            assert!(client_of(&server.base).lyrics("s1").is_err(), "{:?}", server.asked_for());
         }
     }
 
