@@ -4,11 +4,11 @@
 //! arriving, see `ahead`) → `Dsp` (levelling, equaliser) → `Resample` (to the
 //! output's rate) → `Fit` (to the output's channels; balance, mono) →
 //! `Stretch` (another speed at the same pitch) → `Limit` (nothing over full
-//! volume) → `Faded` (the deck's fade) → `Tap` (copy for the visualiser) →
-//! `Faded` (the volume) → one of two decks → the output device.
+//! volume) → `Faded` (the deck's fade, and its dip) → `Tap` (copy for the
+//! visualiser) → `Faded` (the volume) → one of the decks → the output device.
 //! rodio is so handed sound it has nothing to convert, but for a speed that
 //! moves the pitch: that one is rodio's own.
-//! Two decks let one track fade out while the next fades in. The device
+//! Several decks let one track fade out while the next fades in. The device
 //! stream lives on its own thread (it is not `Send` on every platform); the
 //! deck handles are used from the UI thread. That thread can open the output
 //! again and move the decks over to it, for a phone that lost its headphones,
@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use rodio::cpal::{self, traits::HostTrait as _};
@@ -175,6 +175,14 @@ impl Fade {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
+    fn target(&self) -> f32 {
+        f32::from_bits(self.target.load(Ordering::Relaxed))
+    }
+
+    fn seconds(&self) -> f32 {
+        f32::from_bits(self.seconds.load(Ordering::Relaxed))
+    }
+
     /// Head for a level from wherever it is.
     fn set(&self, target: f32, seconds: f32) {
         self.seconds.store(seconds.max(0.005).to_bits(), Ordering::Relaxed);
@@ -191,16 +199,20 @@ impl Fade {
     /// The level one frame on, of which there are `rate` a second. For the
     /// audio thread alone.
     fn step(&self, rate: u32) -> f32 {
-        let (level, target) = (self.level(), f32::from_bits(self.target.load(Ordering::Relaxed)));
+        let (level, target) = (self.level(), self.target());
         if level == target {
             return level;
         }
-        let step = 1. / (f32::from_bits(self.seconds.load(Ordering::Relaxed)) * rate as f32);
+        let step = 1. / (self.seconds() * rate as f32);
         let level = if level < target { (level + step).min(target) } else { (level - step).max(target) };
         self.level.store(level.to_bits(), Ordering::Relaxed);
         level
     }
 }
+
+/// How long a song may take to fade out that gives way to one just told to
+/// play, while a louder one is fading out as well, in seconds.
+const GIVE_WAY: f32 = 0.03;
 
 /// How long a change of the volume takes, in seconds.
 const VOLUME_GLIDE: f32 = 0.03;
@@ -470,6 +482,10 @@ impl<S: rodio::Source> rodio::Source for Dsp<S> {
 struct Faded<S> {
     source: S,
     fade: Arc<Fade>,
+    /// It is the fade from one song to the next: a song that has faded out is
+    /// over, and one lined up behind it never begins.
+    ends: bool,
+    begun: bool,
     /// The level of the current frame.
     level: f32,
     /// How much of the current frame has been given. A seek leaves it as it
@@ -479,7 +495,7 @@ struct Faded<S> {
 
 impl<S: rodio::Source> Faded<S> {
     fn new(source: S, fade: Arc<Fade>) -> Self {
-        Self { source, fade, level: 0., given: 0 }
+        Self { source, fade, ends: false, begun: false, level: 0., given: 0 }
     }
 }
 
@@ -489,8 +505,12 @@ impl<S: rodio::Source> Iterator for Faded<S> {
     fn next(&mut self) -> Option<Self::Item> {
         // Asked first: with a frame's last sample the source may already tell of the next.
         let channels = self.source.channels().get();
+        if self.given == 0 && self.ends && self.fade.target() == 0. && (self.fade.level() == 0. || !self.begun) {
+            return None;
+        }
         let sample = self.source.next()?;
         if self.given == 0 {
+            self.begun = true;
             self.level = self.fade.step(self.source.sample_rate().get());
         }
         self.given = (self.given + 1) % channels;
@@ -991,16 +1011,26 @@ enum Ask {
 /// How long a closed output may take to give the decks' sounds back.
 const GIVE_BACK: Duration = Duration::from_secs(1);
 
+/// How many decks there are: one for the song that plays and one for the song
+/// before it, still fading out, and a free one for the next song. So that one
+/// can begin at once, whenever it comes.
+const DECKS: usize = 3;
+
 struct Deck {
     player: rodio::Player,
+    /// The fade from one song to the next.
     fade: Arc<Fade>,
+    /// What `fade_to` sets, for a pause and the like. The sound is at both
+    /// levels multiplied, so that neither undoes the other.
+    dip: Arc<Fade>,
     /// The volume. rodio's own stays at full, as it changes in one step.
     volume: Arc<Fade>,
 }
 
 impl Deck {
     fn new(player: rodio::Player) -> Self {
-        Self { player, fade: Arc::new(Fade::new()), volume: Arc::new(Fade::new()) }
+        let fade = || Arc::new(Fade::new());
+        Self { player, fade: fade(), dip: fade(), volume: fade() }
     }
 
     /// Take out all that is loaded. Waits until the output has read on.
@@ -1014,7 +1044,7 @@ impl Deck {
 
 /// Take back the decks' sounds from an output that has been closed. False when
 /// it kept one: those that did come back wait here for the next try.
-fn take_back(sounds: &mut [Option<Sound>; 2], returned: &Receiver<(usize, Sound)>) -> bool {
+fn take_back(sounds: &mut [Option<Sound>; DECKS], returned: &Receiver<(usize, Sound)>) -> bool {
     while sounds.iter().any(Option::is_none) {
         let Ok((deck, sound)) = returned.recv_timeout(GIVE_BACK) else { return false };
         sounds[deck] = Some(sound);
@@ -1036,7 +1066,7 @@ fn keep_output<S>(
     returned: Receiver<(usize, Sound)>,
 ) {
     let mut stream = Some(stream);
-    let mut sounds: [Option<Sound>; 2] = [None, None];
+    let mut sounds = [const { None }; DECKS];
     for ask in requests {
         let answer = match ask {
             Ask::Reopen(answer) => answer,
@@ -1092,11 +1122,9 @@ fn keep_output<S>(
 /// from outside, as a `Player` is not `Sync`: no other thread can open the
 /// output again for it.
 pub struct Player {
-    decks: [Deck; 2],
+    decks: [Deck; DECKS],
     /// The deck carrying the current track.
     active: Cell<usize>,
-    /// A deck that is fading out, and when to silence it for good.
-    retiring: Cell<Option<(usize, Instant)>>,
     recent: Arc<Mutex<Recent>>,
     shared: Arc<Shared>,
     /// Numbers sources as they start, for `Recent::owner`.
@@ -1149,7 +1177,7 @@ impl Player {
             match open(reports.clone()) {
                 Ok(Opened { stream, mixer, output }) => {
                     let (back, returned) = channel();
-                    let decks = [0, 1].map(|n| {
+                    let decks = std::array::from_fn(|n| {
                         let (player, sound) = deck(&output);
                         mixer.add(Lent { sound, deck: n, back: back.clone() });
                         player
@@ -1162,8 +1190,8 @@ impl Player {
                 }
             }
         })?;
-        let ([first, second], output) = rx.recv().context("audio thread stopped before it started")??;
-        Ok(Self { moved, lost: RefCell::new(lost), asks, ..Self::with_decks(first, second, output) })
+        let (decks, output) = rx.recv().context("audio thread stopped before it started")??;
+        Ok(Self { moved, lost: RefCell::new(lost), asks, ..Self::with_decks(decks, output) })
     }
 
     /// Whether the device sound went to is gone, headphones pulled out for
@@ -1206,11 +1234,10 @@ impl Player {
         answered.recv().context("the audio thread stopped")?
     }
 
-    fn with_decks(first: rodio::Player, second: rodio::Player, output: Output) -> Self {
+    fn with_decks(decks: [rodio::Player; DECKS], output: Output) -> Self {
         Self {
-            decks: [Deck::new(first), Deck::new(second)],
+            decks: decks.map(Deck::new),
             active: Cell::new(0),
-            retiring: Cell::new(None),
             recent: Arc::default(),
             shared: Arc::default(),
             started: Cell::new(0),
@@ -1235,16 +1262,12 @@ impl Player {
 
     /// Wrap decoded audio in the processing chain for one deck.
     fn chain(&self, audio: Audio, deck: usize, gain_db: f32) -> impl rodio::Source + Send + 'static {
+        self.poll();
         self.started.set(self.started.get() + 1);
         let (layout, held) = (Arc::<Layout>::default(), Arc::<Held>::default());
         let gain = Arc::new(Gain::new(gain_db));
-        let mut gains = self.gains.borrow_mut();
-        // A source that has been dropped has let go of its gain.
-        gains.retain(|(_, gain)| Arc::strong_count(gain) > 1);
-        gains.push((self.started.get(), gain.clone()));
-        let mut waits = self.waits.borrow_mut();
-        waits.retain(|(_, wait)| Arc::strong_count(wait) > 1);
-        waits.extend(audio.wait.clone().map(|wait| (self.started.get(), wait)));
+        self.gains.borrow_mut().push((self.started.get(), gain.clone()));
+        self.waits.borrow_mut().extend(audio.wait.clone().map(|wait| (self.started.get(), wait)));
         let processed = Dsp::new(audio.sound, self.shared.clone(), gain);
         let (rate, channels) = self.layout;
         let tempo = Arc::new(Tempo::new(rate, channels, self.speeds().0));
@@ -1256,9 +1279,10 @@ impl Player {
         let fitted = Fit::new(resampled, channels, self.shared.clone());
         let stretched = Stretch::new(fitted, tempo, audio.wait);
         let limited = Limit::new(stretched, held.clone());
-        let Deck { fade, volume, .. } = &self.decks[deck];
+        let Deck { fade, dip, volume, .. } = &self.decks[deck];
+        let faded = Faded { ends: true, ..Faded::new(limited, fade.clone()) };
         let copied = Tap {
-            source: Faded::new(limited, fade.clone()),
+            source: Faded::new(faded, dip.clone()),
             recent: self.recent.clone(),
             id: self.started.get(),
             layout,
@@ -1270,34 +1294,62 @@ impl Player {
 
     /// Start a track now, replacing whatever plays. With `crossfade` seconds
     /// above zero and something playing, the old track fades out underneath
-    /// the new one instead of being cut. `gain_db` is the track's levelling gain.
+    /// the new one instead of being cut, and what was lined up behind it is
+    /// gone. `gain_db` is the track's levelling gain. The new track is at its
+    /// full level, also after a `fade_to`.
     pub fn play(&self, audio: Audio, gain_db: f32, crossfade: f32) {
-        let old = self.active.get();
-        let blend = crossfade > 0. && !self.decks[old].player.empty() && !self.decks[old].player.is_paused();
+        let blend = crossfade > 0. && !self.finished() && !self.deck().player.is_paused();
         if blend {
-            let new = 1 - old;
-            self.decks[new].clear();
-            self.decks[new].fade.put(0.);
-            self.decks[new].fade.set(1., crossfade);
-            self.decks[old].fade.set(0., crossfade);
-            self.retiring.set(Some((old, Instant::now() + Duration::from_secs_f32(crossfade + 0.1))));
-            self.decks[new].player.append(self.chain(audio, new, gain_db));
-            self.decks[new].player.play();
-            self.active.set(new);
+            self.active.set(self.make_way(crossfade));
         } else {
             for deck in &self.decks {
                 deck.player.stop();
             }
-            self.retiring.set(None);
             if let Ok(mut recent) = self.recent.lock() {
                 recent.samples.clear();
             }
-            self.deck().clear();
-            self.deck().fade.put(1.);
-            self.deck().player.append(self.chain(audio, old, gain_db));
-            self.deck().player.play();
         }
+        let deck = self.deck();
+        deck.clear();
+        // Nothing of how the last song here was left is heard in this one.
+        deck.volume.put(deck.volume.target());
+        deck.dip.put(1.);
+        if blend {
+            deck.fade.put(0.);
+            deck.fade.set(1., crossfade);
+        } else {
+            deck.fade.put(1.);
+        }
+        deck.player.append(self.chain(audio, self.active.get(), gain_db));
+        deck.player.play();
         self.current.set(self.started.get());
+    }
+
+    /// Have all that sounds fade out, and give the deck for a new song: a free
+    /// one, or without one that with the quietest song.
+    fn make_way(&self, crossfade: f32) -> usize {
+        let level = |n: &usize| match &self.decks[*n] {
+            deck if deck.player.empty() => -1.,
+            deck => deck.fade.level(),
+        };
+        let by_level = |a: &usize, b: &usize| level(a).total_cmp(&level(b));
+        let loudest = (0..DECKS).max_by(by_level).unwrap_or(0);
+        let quietest = (0..DECKS).min_by(by_level).unwrap_or(0);
+        for (n, deck) in self.decks.iter().enumerate() {
+            let seconds = if n != loudest {
+                GIVE_WAY
+            } else if deck.dip.target() < 1. {
+                // On its way to silence, it is not to come back when the dip ends.
+                deck.dip.seconds()
+            } else if n == self.active.get() {
+                crossfade
+            } else {
+                // It goes on from where it is.
+                continue;
+            };
+            deck.fade.set(0., seconds.min(crossfade));
+        }
+        quietest
     }
 
     /// Line a track up to follow the current one with no gap.
@@ -1311,15 +1363,12 @@ impl Player {
         self.deck().player.len()
     }
 
-    /// Housekeeping, called regularly: silences a deck once its fade-out is done.
+    /// Housekeeping, called regularly: lets go of what was kept for songs that
+    /// are over. One that has faded out ends by itself.
     pub fn poll(&self) {
-        if let Some((deck, when)) = self.retiring.get() {
-            if Instant::now() >= when {
-                self.decks[deck].player.stop();
-                self.decks[deck].fade.set(1., 0.05);
-                self.retiring.set(None);
-            }
-        }
+        // A source that has been dropped has let go of its gain.
+        self.gains.borrow_mut().retain(|(_, gain)| Arc::strong_count(gain) > 1);
+        self.waits.borrow_mut().retain(|(_, wait)| Arc::strong_count(wait) > 1);
     }
 
     /// Change what the processing stage does. The resampler has read a little
@@ -1380,9 +1429,12 @@ impl Player {
         layout.get().map(|(rate, _)| rate)
     }
 
-    /// Glide the current track's level to `target` (0.0..=1.0) over `seconds`.
+    /// Glide the level of all that sounds to `target` (0.0..=1.0) over `seconds`.
+    /// A crossfade goes on underneath.
     pub fn fade_to(&self, target: f32, seconds: f32) {
-        self.deck().fade.set(target, seconds);
+        for deck in &self.decks {
+            deck.dip.set(target, seconds);
+        }
     }
 
     pub fn pause(&self) {
@@ -1402,7 +1454,6 @@ impl Player {
         for deck in &self.decks {
             deck.player.stop();
         }
-        self.retiring.set(None);
         self.tempos.borrow_mut().clear();
     }
 
@@ -1572,7 +1623,7 @@ mod tests {
     fn a_new_song_starts_at_zero_even_before_it_sounds() {
         let (first, mut sound) = rodio::Player::new();
         let (second, _silent) = rodio::Player::new();
-        let player = Player::with_decks(first, second, output(8_000));
+        let player = on_decks(first, second, output(8_000));
         let song = || Audio::from_bytes(wav()).unwrap();
         player.play(song(), 0., 0.);
         sound.by_ref().take(12_000).for_each(drop);
@@ -1918,11 +1969,16 @@ mod tests {
         assert!(out[4_896..].iter().all(|v| *v == 0.));
     }
 
+    /// A player whose first two decks are these.
+    fn on_decks(first: rodio::Player, second: rodio::Player, output: Output) -> Player {
+        Player::with_decks([first, second, rodio::Player::new().0], output)
+    }
+
     /// What `chain` needs to make chains as it does for playing.
     fn player(rate: u32) -> Player {
         let (first, _) = rodio::Player::new();
         let (second, _) = rodio::Player::new();
-        Player::with_decks(first, second, output(rate))
+        on_decks(first, second, output(rate))
     }
 
     /// Decibels that take `tone` to twice full volume.
@@ -1940,11 +1996,14 @@ mod tests {
     #[test]
     fn two_boosted_decks_in_a_crossfade_stay_within_full_volume() {
         let player = player(48_000);
+        let chain = |deck| player.chain(Audio::of(Box::new(tone(1000., 2))), deck, TO_TWICE_FULL);
+        let (mut old, new) = (chain(0), chain(1));
+        // One that has not begun would not begin any more.
+        old.by_ref().take(2).for_each(drop);
         player.decks[0].fade.set(0., 0.5);
         player.decks[1].fade.put(0.);
         player.decks[1].fade.set(1., 0.5);
-        let chain = |deck| player.chain(Audio::of(Box::new(tone(1000., 2))), deck, TO_TWICE_FULL);
-        let mixed: Vec<f32> = chain(0).zip(chain(1)).map(|(old, new)| old + new).collect();
+        let mixed: Vec<f32> = old.zip(new).map(|(old, new)| old + new).collect();
         let loudest = mixed.iter().fold(0f32, |m, v| m.max(v.abs()));
         assert!((0.99..=1.001).contains(&loudest), "{loudest}");
     }
@@ -1968,7 +2027,7 @@ mod tests {
     fn the_chain_hands_over_sound_at_the_outputs_rate() {
         let (first, mut sound) = rodio::Player::new();
         let (second, _silent) = rodio::Player::new();
-        let player = Player::with_decks(first, second, output(48_000));
+        let player = on_decks(first, second, output(48_000));
         assert_eq!(player.snapshot(), Snapshot { song: None, held_db: 0., can_keep_pitch: true, output: output(48_000) });
         // Songs are made for the output the player began with, also when it plays into another one later.
         player.output.replace(Output { channels: 6, ..output(48_000) });
@@ -1995,7 +2054,7 @@ mod tests {
     fn a_paused_limiter_reads_idle() {
         let (first, mut sound) = rodio::Player::new();
         let (second, _silent) = rodio::Player::new();
-        let player = Player::with_decks(first, second, output(8_000));
+        let player = on_decks(first, second, output(8_000));
         // The song is very quiet; this takes its peaks to about three times full volume.
         player.play(Audio::from_bytes(wav()).unwrap(), 60., 0.);
         sound.by_ref().take(4_000).for_each(drop);
@@ -2016,7 +2075,7 @@ mod tests {
     fn each_deck_has_a_limiter_of_its_own() {
         let (first, mut old) = rodio::Player::new();
         let (second, mut new) = rodio::Player::new();
-        let player = Player::with_decks(first, second, output(8_000));
+        let player = on_decks(first, second, output(8_000));
         player.play(Audio::from_bytes(wav()).unwrap(), 60., 0.);
         old.by_ref().take(4_000).for_each(drop);
         player.play(Audio::of(Box::new(tone(1000., 2))), 0., 1.);
@@ -2230,7 +2289,7 @@ mod tests {
     fn gains_reach_the_song_and_the_one_lined_up() {
         let (first, mut sound) = rodio::Player::new();
         let (second, _silent) = rodio::Player::new();
-        let player = Player::with_decks(first, second, output(8_000));
+        let player = on_decks(first, second, output(8_000));
         let song = || Audio::from_bytes(wav()).unwrap();
         let kept = || player.gains.borrow().iter().map(|(_, gain)| gain.db()).collect::<Vec<_>>();
         player.play(song(), 0., 0.);
@@ -2327,7 +2386,7 @@ mod tests {
     fn playing_into_the_mixer(rate: u32) -> (Player, Reader) {
         let (first, sound) = deck(&output(rate));
         let (second, _silent) = deck(&output(rate));
-        (Player::with_decks(first, second, output(rate)), as_the_mixer(sound, rate))
+        (on_decks(first, second, output(rate)), as_the_mixer(sound, rate))
     }
 
     /// Play a quarter of a second of the first layout with `second` queued
@@ -2511,7 +2570,7 @@ mod tests {
             let wider = Output { channels: wide, ..output(48_000) };
             let (first, mut sound) = deck(&wider);
             let (second, _silent) = deck(&wider);
-            let player = Player::with_decks(first, second, wider);
+            let player = on_decks(first, second, wider);
             player.play(audio(48_000, song, vec![0.25; song as usize * 4_800]), 0., 0.);
             sound.by_ref().take(4_800 * wide as usize).for_each(drop);
             let (copy, rate) = player.recent();
@@ -2525,7 +2584,7 @@ mod tests {
         for keep in [true, false] {
             let (first, sound) = rodio::Player::new();
             let (second, _silent) = rodio::Player::new();
-            let player = Player::with_decks(first, second, output(48_000));
+            let player = on_decks(first, second, output(48_000));
             player.play(audio(48_000, 2, noise(2, 48_000 * 6)), 0., 0.);
             let mut heard = as_the_mixer(sound, 48_000);
             heard.by_ref().take(2 * 48_000 * 2).for_each(drop);
@@ -2543,7 +2602,7 @@ mod tests {
     fn a_song_playing(rate: u32, secs: usize) -> (Player, Reader) {
         let (first, sound) = rodio::Player::new();
         let (second, _) = rodio::Player::new();
-        let player = Player::with_decks(first, second, output(48_000));
+        let player = on_decks(first, second, output(48_000));
         player.play(audio(rate, 2, noise(2, rate as usize * secs)), 0., 0.);
         (player, as_the_mixer(sound, 48_000))
     }
@@ -2729,7 +2788,7 @@ mod tests {
     fn a_seek_with_nothing_loaded_is_not_left_for_the_next_song() {
         let (first, sound) = rodio::Player::new();
         let (second, _) = rodio::Player::new();
-        let player = Player::with_decks(first, second, output(48_000));
+        let player = on_decks(first, second, output(48_000));
         let mut heard = as_the_mixer(sound, 48_000);
         // A song whose every sample tells how many seconds in it is, over 32.
         let song = || audio(48_000, 2, (0..48_000 * 16).flat_map(|i| [i as f32 / 48_000. / 32.; 2]).collect());
@@ -2778,7 +2837,7 @@ mod tests {
     fn a_tone_playing(speed: f32, keep: bool) -> (Player, Reader) {
         let (first, sound) = rodio::Player::new();
         let (second, _) = rodio::Player::new();
-        let player = Player::with_decks(first, second, output(48_000));
+        let player = on_decks(first, second, output(48_000));
         player.set_speed(speed, keep);
         player.play(audio(44_100, 2, steady(4)), 0., 0.);
         (player, as_the_mixer(sound, 48_000))
@@ -2894,7 +2953,7 @@ mod tests {
     fn gains_in_a_crossfade_go_to_the_song_coming_in() {
         let (first, old) = rodio::Player::new();
         let (second, new) = rodio::Player::new();
-        let player = Player::with_decks(first, second, output(48_000));
+        let player = on_decks(first, second, output(48_000));
         let (mut old, mut new) = (as_the_mixer(old, 48_000), as_the_mixer(new, 48_000));
         let song = || audio(48_000, 2, noise(2, 48_000));
         player.play(song(), -3., 0.);
@@ -2904,7 +2963,7 @@ mod tests {
             old.by_ref().take(96).for_each(drop);
             new.by_ref().take(96).for_each(drop);
         }
-        assert!(player.decks.iter().all(|deck| !deck.player.empty()), "both sound");
+        assert!(player.decks[..2].iter().all(|deck| !deck.player.empty()), "both sound");
         let handles: Vec<Arc<Gain>> = player.gains.borrow().iter().map(|(_, gain)| gain.clone()).collect();
         player.set_gains(-6., 0.);
         assert_eq!(handles.iter().map(|gain| gain.db()).collect::<Vec<_>>(), [-3., -6.]);
@@ -2954,7 +3013,7 @@ mod tests {
         for rate in [RATE, 48_000] {
             let (first, _sound) = rodio::Player::new();
             let (second, _silent) = rodio::Player::new();
-            let player = Player::with_decks(first, second, output(rate));
+            let player = on_decks(first, second, output(rate));
             assert_a_seek_keeps_the_sides(player.chain(Audio::of(Box::new(sides())), 0, 0.));
             // Six channels whose mix is above nothing on the left and below it on the right.
             let surround = (0..2 * RATE).flat_map(|_| [0.5, -0.5, 0.1, 0., 0.2, -0.3]).collect();
@@ -3231,6 +3290,163 @@ mod tests {
         assert!(!player.output_lost());
         assert_eq!((player.position(), player.loaded()), (at, 1));
         assert!(system.hear(4_800).iter().any(|sample| *sample != 0.));
+    }
+
+    /// Seconds of a tone of so many whole hertz, so low that a jump stands out from it.
+    fn hum(hz: f32, secs: usize) -> Audio {
+        audio(48_000, 2, tone_at(48_000, hz, 2).collect::<Vec<f32>>().repeat(secs))
+    }
+
+    /// Seconds of one steady frame, which shows a song's level as it is.
+    fn level(left: f32, right: f32, secs: usize) -> Audio {
+        audio(48_000, 2, [left, right].repeat(48_000 * secs))
+    }
+
+    /// How many decks still hold a song.
+    fn busy(player: &Player) -> usize {
+        player.decks.iter().filter(|deck| !deck.player.empty()).count()
+    }
+
+    #[test]
+    fn a_skip_in_the_middle_of_a_blend_is_clean() {
+        // While the song that goes is the louder one, and while it is the quieter.
+        for at in [14_400, 33_600] {
+            let system = System::default();
+            let player = system.player();
+            player.play(hum(50., 9), 0., 0.);
+            let mut out = system.hear(24_240);
+            player.play(hum(40., 9), 0., 1.);
+            out.extend(system.hear(at));
+            player.play(hum(30., 9), 0., 1.);
+            assert_eq!((player.loaded(), player.position()), (1, Duration::ZERO));
+            out.extend(system.hear(2_400));
+            assert_at(&player, 0.05, 0.01);
+            out.extend(system.hear(48_000));
+            assert_no_click(&out, 48_000, 2, "two skips");
+            assert_eq!((busy(&player), player.loaded()), (1, 1), "nobody had to look after it");
+            let after: Vec<f32> = system.hear(48_000).into_iter().step_by(2).collect();
+            let tones = [30., 40., 50.].map(|hz| (tone_level(&after, 48_000, hz) * 100.).round());
+            assert_eq!(tones, [20., 0., 0.], "only the new one is left");
+        }
+    }
+
+    #[test]
+    fn ten_skips_within_a_second_leave_one_song() {
+        let system = System::default();
+        let player = system.player();
+        player.play(hum(50., 9), 0., 0.);
+        let mut out = system.hear(24_240);
+        for n in 0..10 {
+            player.play(hum(30. + n as f32, 9), 0., 2.);
+            out.extend(system.hear(4_800));
+            assert_eq!(player.loaded(), 1);
+            assert_at(&player, 0.1, 0.01);
+        }
+        out.extend(system.hear(96_000));
+        assert_no_click(&out, 48_000, 2, "ten skips");
+        assert_eq!((busy(&player), player.loaded()), (1, 1));
+        player.poll();
+        assert_eq!((player.gains.borrow().len(), player.waits.borrow().len()), (1, 0));
+        assert!(player.tempos.borrow().len() <= 4, "{}", player.tempos.borrow().len());
+    }
+
+    /// Faster than any song can give way, with the output running meanwhile.
+    #[test]
+    fn skips_without_a_pause_between_them_are_clean() {
+        let system = System::default();
+        let player = system.player();
+        player.play(hum(50., 20), 0., 0.);
+        let songs: Vec<Audio> = (0..8).map(|n| hum(30. + n as f32, 20)).collect();
+        let mut out = system.hear(24_240);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let heard = scope.spawn(|| {
+                let mut heard = Vec::new();
+                while !done.load(Ordering::Relaxed) && heard.len() < 48_000 * 2 * 15 {
+                    heard.extend(system.hear(480));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                heard
+            });
+            for song in songs {
+                player.play(song, 0., 1.);
+            }
+            done.store(true, Ordering::Relaxed);
+            out.extend(heard.join().unwrap());
+        });
+        out.extend(system.hear(96_000));
+        assert_no_click(&out, 48_000, 2, "eight skips");
+        assert_eq!((busy(&player), player.loaded()), (1, 1));
+    }
+
+    #[test]
+    fn a_song_lined_up_is_not_heard_once_another_is_blended_to() {
+        // It ends in the middle of the blend, and after it.
+        for blend in [1., 0.1] {
+            let system = System::default();
+            let player = system.player();
+            player.play(level(0.5, 0., 1), 0., 0.);
+            player.queue(level(0., 0.5, 1), 0.);
+            system.hear(24_000);
+            player.play(level(0.25, 0., 4), 0., blend);
+            assert_eq!(player.loaded(), 1, "not the one that was lined up");
+            let heard = system.hear(48_000 * 2);
+            assert!(heard.iter().skip(1).step_by(2).all(|right| *right == 0.), "{blend}");
+            assert!(heard.ends_with(&[0.25, 0.]));
+            assert_at(&player, 2., 0.01);
+            assert_eq!(busy(&player), 1);
+        }
+    }
+
+    #[test]
+    fn a_blend_waits_while_the_music_is_paused() {
+        let system = System::default();
+        let player = system.player();
+        // The one that goes is on the left, the one that comes on the right.
+        player.play(level(0.5, 0., 9), 0., 0.);
+        system.hear(24_000);
+        player.play(level(0., 0.5, 9), 0., 0.2);
+        let mut out = system.hear(2_400);
+        player.fade_to(0., 0.05);
+        out.extend(system.hear(2_880));
+        assert!(out.ends_with(&[0., 0.]), "all of it goes down");
+        player.pause();
+        system.hear(4_800);
+        // Longer than the blend takes, and looked after meanwhile.
+        std::thread::sleep(Duration::from_millis(350));
+        player.poll();
+        player.resume();
+        player.fade_to(1., 0.05);
+        out.extend(system.hear(9_600));
+        // How far the blend is, by the two levels, whatever the level of both.
+        // Next to silence it does not count: rodio's decks do not go on at the
+        // same moment after a pause, but within 5 ms.
+        let shares: Vec<f32> = out.chunks(2).filter(|x| x[0] + x[1] > 0.06).map(|x| x[1] / (x[0] + x[1])).collect();
+        assert!(shares.windows(2).all(|x| x[1] >= x[0] - 1e-4 && x[1] - x[0] < 0.2), "it goes one way, and waited");
+        assert!(out.iter().zip(&out[2..]).all(|(a, b)| (a - b).abs() < 0.001), "nothing jumps");
+        assert!(out.ends_with(&[0., 0.5]) && busy(&player) == 1);
+        assert!(shares.contains(&1.) && shares.iter().any(|share| (0.5..0.6).contains(share)));
+    }
+
+    /// Skipped while it was fading for a pause, a song does not come back
+    /// with the next pause's end.
+    #[test]
+    fn a_song_that_was_fading_for_a_pause_is_gone_with_it() {
+        let system = System::default();
+        let player = system.player();
+        player.play(level(0.5, 0., 9), 0., 0.);
+        system.hear(24_000);
+        player.fade_to(0., 0.15);
+        let mut out = system.hear(2_400);
+        player.play(level(0., 0.5, 9), 0., 5.);
+        out.extend(system.hear(9_600));
+        player.fade_to(0., 0.01);
+        out.extend(system.hear(4_800));
+        player.fade_to(1., 0.01);
+        out.extend(system.hear(9_600));
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        assert!(left.windows(2).all(|x| x[1] <= x[0]), "it only ever goes down");
+        assert!(left.ends_with(&[0.]) && out[out.len() - 1] > 0.02);
     }
 
     #[test]
