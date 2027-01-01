@@ -144,29 +144,62 @@ impl Shared {
 
 /// Tells when what the output reads will be played. It reads a good deal at
 /// once, and then nothing until that is played, so the moment of reading is
-/// early by as much as is still waiting. Least for the first of each lot: by
-/// the latest of them all go, a second back or two.
+/// early by as much as is still waiting. Not for the first of each lot, which
+/// is read as soon as there is room: by those of the last second or so it goes.
 #[derive(Default)]
 struct Reading {
     /// By how much, in microseconds, reading was behind the count of frames at
-    /// its latest: in this second and in the one before.
-    latest: [Option<i64>; 2],
-    since: Duration,
+    /// the beginning of each lot. The newest is `lots[(next - 1) % KEPT]`.
+    lots: [i64; Reading::KEPT],
+    next: usize,
+    known: usize,
+    /// What is usual among them.
+    usual: i64,
+    read: Option<Duration>,
+    began: Duration,
 }
 
 impl Reading {
+    const KEPT: usize = 24;
+    /// Nothing read for so long, and the next lot begins. One that never ends
+    /// is taken for several.
+    const PAUSE: Duration = Duration::from_millis(1);
+    const LONG: Duration = Duration::from_millis(250);
+    /// So much later several times in a row, the output stood still meanwhile.
+    /// Once is only a computer that was busy for a moment.
+    const SHIFTED: i64 = 10_000;
+    const IN_A_ROW: usize = 3;
+
     /// The moment the frame after so many is played, if it is read `now`.
     fn at(&mut self, frames: u64, rate: u32, now: Duration) -> Duration {
-        const LOOKS_BACK: Duration = Duration::from_secs(1);
         let counted = (frames as f64 * 1e6 / rate.max(1) as f64) as i64;
-        let behind = now.as_micros() as i64 - counted;
-        if now.saturating_sub(self.since) >= LOOKS_BACK {
-            self.latest = [None, self.latest[0]];
-            self.since = now;
+        let paused = self.read.replace(now).is_none_or(|read| now.saturating_sub(read) >= Self::PAUSE);
+        if paused || now.saturating_sub(self.began) >= Self::LONG {
+            self.began = now;
+            self.lot(now.as_micros() as i64 - counted);
         }
-        self.latest[0] = self.latest[0].max(Some(behind));
-        let latest = self.latest[0].max(self.latest[1]).unwrap_or(behind);
-        Duration::from_micros((counted + latest).max(0) as u64)
+        Duration::from_micros((counted + self.usual).max(0) as u64)
+    }
+
+    fn lot(&mut self, behind: i64) {
+        self.lots[self.next] = behind;
+        self.next = (self.next + 1) % Self::KEPT;
+        self.known = (self.known + 1).min(Self::KEPT);
+        let newest = |n: usize| self.lots[(self.next + Self::KEPT - 1 - n) % Self::KEPT];
+        let off = |n: usize| newest(n) - self.usual;
+        let shifted = (0..Self::IN_A_ROW).all(|n| off(n) > Self::SHIFTED) || (0..Self::IN_A_ROW).all(|n| off(n) < -Self::SHIFTED);
+        if self.known > Self::IN_A_ROW && shifted {
+            self.known = Self::IN_A_ROW;
+        }
+        // An output that has just been opened has yet to get going.
+        self.usual = if self.known <= Self::IN_A_ROW {
+            behind
+        } else {
+            let mut sorted = [0; Self::KEPT];
+            (0..self.known).for_each(|n| sorted[n] = newest(n));
+            sorted[..self.known].sort_unstable();
+            sorted[self.known / 2]
+        };
     }
 }
 
@@ -176,22 +209,39 @@ struct Pace {
     /// When what is read just now will be played, in microseconds since
     /// `made`. Zero where nothing was read yet.
     plays: AtomicU64,
+    /// The time by a test's own clock, which does not hang on how busy the
+    /// computer is, in microseconds since `made`.
+    #[cfg(test)]
+    clock: AtomicU64,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Self { made: Instant::now(), plays: AtomicU64::new(0) }
+        Self {
+            made: Instant::now(),
+            plays: AtomicU64::new(0),
+            #[cfg(test)]
+            clock: AtomicU64::new(0),
+        }
     }
 }
 
 impl Pace {
+    fn elapsed(&self) -> Duration {
+        #[cfg(test)]
+        if let now @ 1.. = self.clock.load(Ordering::Relaxed) {
+            return Duration::from_micros(now);
+        }
+        self.made.elapsed()
+    }
+
     fn plays(&self) -> Option<Duration> {
         Some(Duration::from_micros(self.plays.load(Ordering::Relaxed))).filter(|plays| !plays.is_zero())
     }
 
     /// The moment what is read just now is played, since `made`.
     fn now(&self) -> Duration {
-        self.plays().unwrap_or_else(|| self.made.elapsed())
+        self.plays().unwrap_or_else(|| self.elapsed())
     }
 
     /// By how much the output is ahead with reading, at a moment.
@@ -946,7 +996,7 @@ impl Lent {
 
     fn count(&mut self) {
         let rate = rodio::Source::sample_rate(&self.sound).get();
-        let plays = self.reading.at(self.frames, rate, self.pace.made.elapsed());
+        let plays = self.reading.at(self.frames, rate, self.pace.elapsed());
         self.pace.plays.store(plays.as_micros().max(1) as u64, Ordering::Relaxed);
     }
 }
@@ -2900,6 +2950,12 @@ mod tests {
             sound.by_ref().take(frames * 2).collect()
         }
 
+        /// The same at a moment after the player was made.
+        fn hear_at(&self, player: &Player, millis: u64, frames: usize) -> Vec<f32> {
+            player.decks.iter().for_each(|deck| deck.fade.pace.clock.store(millis * 1_000, Ordering::Relaxed));
+            self.hear(frames)
+        }
+
         /// Do something while the output reads on, as another song in place
         /// of one that is loaded has to wait for it.
         fn running(&self, does: impl FnOnce()) {
@@ -3028,17 +3084,40 @@ mod tests {
                 let played = reading.at(frames, 48_000, now);
                 // From the first second on, each piece has its own moment.
                 if cycle > 24 {
-                    let right = Duration::from_secs_f64(frames as f64 / 48_000.) + ms(3);
-                    assert!(played.abs_diff(right) < ms(1), "frame {frames}: {played:?}, not {right:?}");
+                    let right = Duration::from_secs_f64(frames as f64 / 48_000.) + ms(1);
+                    assert!(played.abs_diff(right) <= ms(1), "frame {frames}: {played:?}, not {right:?}");
                 }
                 frames += 512;
             }
         }
-        // The output stood still for a while. What comes after is later by that.
-        let now = Duration::from_secs_f64(frames as f64 / 48_000.) + ms(100);
-        assert!(reading.at(frames, 48_000, now).abs_diff(now) < ms(1));
-        frames += 512;
-        assert!(reading.at(frames, 48_000, now).abs_diff(now + Duration::from_secs_f64(512. / 48_000.)) < ms(1));
+    }
+
+    #[test]
+    fn one_late_look_does_not_move_the_pace_but_a_stop_does() {
+        let (ms, secs) = (Duration::from_millis, |frames: u64| Duration::from_secs_f64(frames as f64 / 48_000.));
+        let (mut reading, mut frames) = (Reading::default(), 0u64);
+        // Reads a lot, this much later than is usual, and tells by how much
+        // what is then read is taken to be played later than it is.
+        let mut lot = |late: u64| {
+            let now = secs(frames) + ms(late);
+            let played = reading.at(frames, 48_000, now);
+            reading.at(frames + 512, 48_000, now + Duration::from_micros(40));
+            let off = played.as_secs_f64() - secs(frames).as_secs_f64();
+            frames += 2048;
+            (off * 1000.).round() as i64
+        };
+        (0..40).for_each(|_| _ = lot(1));
+        assert_eq!(lot(1), 1);
+        // The computer was busy for a moment. There was enough to play.
+        assert_eq!([lot(31), lot(1), lot(1)], [1, 1, 1]);
+        // Nothing was played for a fifth of a second: all comes later now.
+        let after: Vec<i64> = (0..8).map(|_| lot(201)).collect();
+        assert!(after[3..].iter().all(|off| *off == 201), "{after:?}");
+    }
+
+    /// A moment so many milliseconds after the player was made.
+    fn moment(player: &Player, millis: u64) -> Instant {
+        player.deck().fade.pace.made + Duration::from_millis(millis)
     }
 
     #[test]
@@ -3046,19 +3125,17 @@ mod tests {
         let system = System::default();
         let player = system.player();
         player.load(audio(48_000, 2, noise(2, 48_000 * 8)), 0.);
-        system.hear(480);
+        system.hear_at(&player, 100, 4_800);
         player.resume();
-        let began = Instant::now();
         // Two seconds are read at once, and next to none of it is played yet.
-        system.hear(96_000);
-        assert_at(&player, 2., 0.02);
-        let now = began + Duration::from_millis(500);
-        let place = player.place_at(now).as_secs_f32();
-        assert!((place - 0.5).abs() < 0.05, "{place}");
+        system.hear_at(&player, 200, 96_000);
+        assert_at(&player, 2., 0.01);
+        let place = player.place_at(moment(&player, 700)).as_secs_f32();
+        assert!((place - 0.5).abs() < 0.01, "{place}");
         // Paused, it is where it is.
         player.pause();
-        system.hear(480);
-        assert_eq!(player.place_at(now), player.position());
+        system.hear_at(&player, 2_200, 480);
+        assert_eq!(player.place_at(moment(&player, 2_200)), player.position());
     }
 
     /// How long it is silent, in seconds, before the first sound.
@@ -3087,19 +3164,19 @@ mod tests {
         let system = System::default();
         let player = system.player();
         player.load(audio(48_000, 2, noise(2, 48_000 * 4)), 0.);
-        system.hear(480);
-        player.resume_at(Instant::now() + Duration::from_millis(300));
+        system.hear_at(&player, 100, 4_800);
+        player.resume_at(moment(&player, 500));
         // The output reads half a second at once, and the sound has its place in it.
-        let silent = silence(&system.hear(24_000));
-        assert!((0.2..=0.3).contains(&silent), "{silent}");
+        let silent = silence(&system.hear_at(&player, 200, 24_000));
+        assert!((silent - 0.3).abs() < 0.002, "{silent}");
         assert_at(&player, 0.5 - silent, 0.01);
         // Once it plays it goes on as any other.
-        assert_eq!(silence(&system.hear(4_800)), 0.);
+        assert_eq!(silence(&system.hear_at(&player, 700, 4_800)), 0.);
         // A moment that has passed is now.
         player.pause();
-        system.hear(4_800);
-        player.resume_at(Instant::now() - Duration::from_secs(1));
-        assert!(silence(&system.hear(4_800)) < 0.01);
+        system.hear_at(&player, 800, 4_800);
+        player.resume_at(moment(&player, 300));
+        assert!(silence(&system.hear_at(&player, 900, 4_800)) < 0.01);
     }
 
     #[test]
@@ -3107,16 +3184,14 @@ mod tests {
         let system = System::default();
         let player = system.player();
         player.load(audio(48_000, 2, noise(2, 48_000 * 4)), 0.);
-        let began = Instant::now();
-        player.resume_at(began + Duration::from_millis(400));
+        player.resume_at(moment(&player, 500));
         // Just opened, it reads a fifth of a second to begin with, and only
         // starts to play that a tenth of a second later.
-        let mut heard = system.hear(9_600);
-        std::thread::sleep(Duration::from_millis(300).saturating_sub(began.elapsed()));
-        heard.extend(system.hear(9_600));
-        // So the second lot is played from 0.3 s on, and the sound begins in it.
+        let mut heard = system.hear_at(&player, 100, 9_600);
+        heard.extend(system.hear_at(&player, 400, 9_600));
+        // So the second lot is played from 0.4 s on, and the sound begins in it.
         let silent = silence(&heard);
-        assert!((silent - 0.3).abs() < 0.02, "{silent}");
+        assert!((silent - 0.3).abs() < 0.002, "{silent}");
     }
 
     #[test]
