@@ -142,15 +142,73 @@ impl Shared {
     }
 }
 
+/// Tells when what the output reads will be played. It reads a good deal at
+/// once, and then nothing until that is played, so the moment of reading is
+/// early by as much as is still waiting. Least for the first of each lot: by
+/// the latest of them all go, a second back or two.
+#[derive(Default)]
+struct Reading {
+    /// By how much, in microseconds, reading was behind the count of frames at
+    /// its latest: in this second and in the one before.
+    latest: [Option<i64>; 2],
+    since: Duration,
+}
+
+impl Reading {
+    /// The moment the frame after so many is played, if it is read `now`.
+    fn at(&mut self, frames: u64, rate: u32, now: Duration) -> Duration {
+        const LOOKS_BACK: Duration = Duration::from_secs(1);
+        let counted = (frames as f64 * 1e6 / rate.max(1) as f64) as i64;
+        let behind = now.as_micros() as i64 - counted;
+        if now.saturating_sub(self.since) >= LOOKS_BACK {
+            self.latest = [None, self.latest[0]];
+            self.since = now;
+        }
+        self.latest[0] = self.latest[0].max(Some(behind));
+        let latest = self.latest[0].max(self.latest[1]).unwrap_or(behind);
+        Duration::from_micros((counted + latest).max(0) as u64)
+    }
+}
+
+/// How far an output has read a deck, for the deck to begin at a moment.
+struct Pace {
+    made: Instant,
+    /// When what is read just now will be played, in microseconds since
+    /// `made`. Zero where nothing was read yet.
+    plays: AtomicU64,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self { made: Instant::now(), plays: AtomicU64::new(0) }
+    }
+}
+
+impl Pace {
+    fn plays(&self) -> Option<Duration> {
+        Some(Duration::from_micros(self.plays.load(Ordering::Relaxed))).filter(|plays| !plays.is_zero())
+    }
+
+    /// The moment what is read just now is played, since `made`.
+    fn now(&self) -> Duration {
+        self.plays().unwrap_or_else(|| self.made.elapsed())
+    }
+
+    /// By how much the output is ahead with reading, at a moment.
+    fn ahead(&self, now: Instant) -> Duration {
+        self.plays().map_or(Duration::ZERO, |plays| plays.saturating_sub(now.saturating_duration_since(self.made)))
+    }
+}
+
 /// A deck's fade: the level it is heading for (0.0..=1.0) and how many
 /// seconds a full swing takes. Stored as bits so the audio thread never waits.
 struct Fade {
     target: AtomicU32,
     seconds: AtomicU32,
     /// A moment before which the deck is to be silent, in microseconds since
-    /// `made`. Taken by the audio thread, which leaves `NO_NEWS`.
+    /// the pace was made. Taken by the audio thread, which leaves `NO_NEWS`.
     start: AtomicU64,
-    made: Instant,
+    pace: Arc<Pace>,
 }
 
 /// What `Fade::start` says apart from a moment: nothing, or not to wait.
@@ -158,18 +216,23 @@ const NO_NEWS: u64 = u64::MAX;
 const AT_ONCE: u64 = 0;
 
 impl Fade {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::of(Arc::default())
+    }
+
+    fn of(pace: Arc<Pace>) -> Self {
         Self {
             target: AtomicU32::new(1f32.to_bits()),
             seconds: AtomicU32::new(0.1f32.to_bits()),
             start: AtomicU64::new(NO_NEWS),
-            made: Instant::now(),
+            pace,
         }
     }
 
     /// Have the deck's sound begin at this moment, or go on at once.
     fn start(&self, when: Option<Instant>) {
-        let when = when.map_or(AT_ONCE, |when| when.saturating_duration_since(self.made).as_micros() as u64);
+        let when = when.map_or(AT_ONCE, |when| when.saturating_duration_since(self.pace.made).as_micros() as u64);
         self.start.store(when, Ordering::Relaxed);
     }
 
@@ -179,7 +242,7 @@ impl Fade {
             return None;
         }
         let start = Duration::from_micros(self.start.swap(NO_NEWS, Ordering::Relaxed));
-        Some(start.saturating_sub(self.made.elapsed()))
+        Some(start.saturating_sub(self.pace.now()))
     }
 
     fn set(&self, target: f32, seconds: f32) {
@@ -867,6 +930,27 @@ struct Lent {
     sound: Sound,
     deck: usize,
     back: Sender<(usize, Sound)>,
+    pace: Arc<Pace>,
+    reading: Reading,
+    /// How many frames have been read, and how many samples since they were
+    /// last counted.
+    frames: u64,
+    given: u32,
+}
+
+/// So many frames are read between two looks at the clock.
+const COUNTS: u32 = 32;
+
+impl Lent {
+    fn new(sound: Sound, deck: usize, back: Sender<(usize, Sound)>, pace: Arc<Pace>) -> Self {
+        Self { sound, deck, back, pace, reading: Reading::default(), frames: 0, given: 0 }
+    }
+
+    fn count(&mut self) {
+        let rate = rodio::Source::sample_rate(&self.sound).get();
+        let plays = self.reading.at(self.frames, rate, self.pace.made.elapsed());
+        self.pace.plays.store(plays.as_micros().max(1) as u64, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Lent {
@@ -880,6 +964,15 @@ impl Iterator for Lent {
     type Item = rodio::Sample;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // Before it is read: the sound may begin in this very frame.
+        if self.given == 0 {
+            self.count();
+        }
+        self.given += 1;
+        if self.given >= COUNTS * u32::from(rodio::Source::channels(&self.sound).get()) {
+            self.given = 0;
+            self.frames += u64::from(COUNTS);
+        }
         self.sound.next()
     }
 
@@ -955,6 +1048,7 @@ fn keep_output<S>(
     requests: Receiver<Ask>,
     back: Sender<(usize, Sound)>,
     returned: Receiver<(usize, Sound)>,
+    paces: [Arc<Pace>; 2],
 ) {
     let mut stream = Some(stream);
     let mut sounds: [Option<Sound>; 2] = [None, None];
@@ -988,7 +1082,7 @@ fn keep_output<S>(
         }
         for (deck, sound) in sounds.iter_mut().enumerate() {
             if let Some(sound) = sound.take() {
-                opened.mixer.add(Lent { sound, deck, back: back.clone() });
+                opened.mixer.add(Lent::new(sound, deck, back.clone(), paces[deck].clone()));
             }
         }
         stream = Some(opened.stream);
@@ -1066,17 +1160,19 @@ impl Player {
         let (asks, requests) = channel();
         let reports = Reports::default();
         let Reports { moved, lost } = reports.clone();
+        let paces = [Arc::<Pace>::default(), Arc::default()];
+        let counted = paces.clone();
         std::thread::Builder::new().name("audio-output".into()).spawn(move || {
             match open(reports.clone()) {
                 Ok(Opened { stream, mixer, output }) => {
                     let (back, returned) = channel();
                     let decks = [0, 1].map(|n| {
                         let (player, sound) = deck(&output);
-                        mixer.add(Lent { sound, deck: n, back: back.clone() });
+                        mixer.add(Lent::new(sound, n, back.clone(), counted[n].clone()));
                         player
                     });
                     let _ = tx.send(Ok((decks, output)));
-                    keep_output(open, stream, reports, requests, back, returned);
+                    keep_output(open, stream, reports, requests, back, returned, counted);
                 }
                 Err(err) => {
                     let _ = tx.send(Err(anyhow!("No audio output device: {err}")));
@@ -1084,7 +1180,7 @@ impl Player {
             }
         })?;
         let ([first, second], output) = rx.recv().context("audio thread stopped before it started")??;
-        Ok(Self { moved, lost: RefCell::new(lost), asks, ..Self::with_decks(first, second, output) })
+        Ok(Self { moved, lost: RefCell::new(lost), asks, ..Self::with_paced(first, second, output, paces) })
     }
 
     /// Whether the device sound went to is gone, headphones pulled out for
@@ -1127,11 +1223,17 @@ impl Player {
         answered.recv().context("the audio thread stopped")?
     }
 
+    /// On decks that no output reads at a pace of its own.
+    #[cfg(test)]
     fn with_decks(first: rodio::Player, second: rodio::Player, output: Output) -> Self {
+        Self::with_paced(first, second, output, [Arc::default(), Arc::default()])
+    }
+
+    fn with_paced(first: rodio::Player, second: rodio::Player, output: Output, [one, two]: [Arc<Pace>; 2]) -> Self {
         Self {
             decks: [
-                Deck { player: first, fade: Arc::new(Fade::new()) },
-                Deck { player: second, fade: Arc::new(Fade::new()) },
+                Deck { player: first, fade: Arc::new(Fade::of(one)) },
+                Deck { player: second, fade: Arc::new(Fade::of(two)) },
             ],
             active: Cell::new(0),
             retiring: Cell::new(None),
@@ -1334,9 +1436,9 @@ impl Player {
         }
     }
 
-    /// Go on at this very moment, for playing in step with others. The sound
-    /// is exact to the sample as the output reads it; how long that then takes
-    /// to be heard is the output's own. Until the moment the place stands
+    /// Go on at this very moment, for playing in step with others. It is exact
+    /// to a few milliseconds, whatever the output reads at once; how long that
+    /// takes to be heard after is the output's own. Until the moment the place stands
     /// still, and `pause` calls it off. One that has passed is now.
     pub fn resume_at(&self, when: Instant) {
         let deck = self.deck();
@@ -1399,6 +1501,18 @@ impl Player {
         let song = self.recent.lock().map_or(self.current.get(), |recent| recent.owner.max(self.current.get()));
         let tempos = self.tempos.borrow();
         tempos.iter().find(|(id, _)| *id == song).map_or(Duration::ZERO, |(_, tempo)| tempo.place())
+    }
+
+    /// How far into the track the sound is that is played at this moment. The
+    /// output reads ahead of that, by as much as it reads at once, which
+    /// `position` has in it. How long the output then takes is not known here.
+    pub fn place_at(&self, now: Instant) -> Duration {
+        let place = self.position();
+        let deck = self.deck();
+        if deck.player.is_paused() || deck.player.empty() {
+            return place;
+        }
+        place.saturating_sub(deck.fade.pace.ahead(now).mul_f32(self.speed.get()))
     }
 
     /// Jump to a point in the track. Refused with nothing loaded: the deck
@@ -2901,6 +3015,52 @@ mod tests {
             system.hear(48_000);
             assert_at(&player, 4., 0.05);
         }
+    }
+
+    #[test]
+    fn what_is_read_in_bursts_is_timed_as_it_is_played() {
+        let ms = Duration::from_millis;
+        // The output plays 2048 frames at a time, and then reads as many at
+        // once, in pieces. It is never more than a few milliseconds late.
+        let (mut reading, mut frames) = (Reading::default(), 0u64);
+        for cycle in 0..60u64 {
+            let late = ms(cycle * 7 % 4);
+            for _ in 0..4 {
+                let now = Duration::from_secs_f64(cycle as f64 * 2048. / 48_000.) + late;
+                let played = reading.at(frames, 48_000, now);
+                // From the first second on, each piece has its own moment.
+                if cycle > 24 {
+                    let right = Duration::from_secs_f64(frames as f64 / 48_000.) + ms(3);
+                    assert!(played.abs_diff(right) < ms(1), "frame {frames}: {played:?}, not {right:?}");
+                }
+                frames += 512;
+            }
+        }
+        // The output stood still for a while. What comes after is later by that.
+        let now = Duration::from_secs_f64(frames as f64 / 48_000.) + ms(100);
+        assert!(reading.at(frames, 48_000, now).abs_diff(now) < ms(1));
+        frames += 512;
+        assert!(reading.at(frames, 48_000, now).abs_diff(now + Duration::from_secs_f64(512. / 48_000.)) < ms(1));
+    }
+
+    #[test]
+    fn a_place_is_told_without_what_is_only_read_ahead() {
+        let system = System::default();
+        let player = system.player();
+        player.load(audio(48_000, 2, noise(2, 48_000 * 8)), 0.);
+        system.hear(480);
+        player.resume();
+        let began = Instant::now();
+        // Two seconds are read at once, and next to none of it is played yet.
+        system.hear(96_000);
+        assert_at(&player, 2., 0.02);
+        let now = began + Duration::from_millis(500);
+        let place = player.place_at(now).as_secs_f32();
+        assert!((place - 0.5).abs() < 0.05, "{place}");
+        // Paused, it is where it is.
+        player.pause();
+        system.hear(480);
+        assert_eq!(player.place_at(now), player.position());
     }
 
     /// How long it is silent, in seconds, before the first sound.
