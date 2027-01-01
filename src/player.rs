@@ -1578,8 +1578,9 @@ impl Player {
         &self.decks[self.active.get()]
     }
 
-    /// Wrap decoded audio in the processing chain for one deck.
-    fn chain(&self, audio: Audio, deck: usize, gain_db: f32) -> impl rodio::Source + Send + 'static {
+    /// Wrap decoded audio in the processing chain for one deck. It may be `joined`
+    /// to the song that was made ready last, to be heard right after it.
+    fn chain(&self, audio: Audio, deck: usize, gain_db: f32, joined: bool) -> impl rodio::Source + Send + 'static {
         self.poll();
         self.started.set(self.started.get() + 1);
         let (layout, held) = (Arc::<Layout>::default(), Arc::<Held>::default());
@@ -1591,6 +1592,7 @@ impl Player {
         let tempo = Arc::new(Tempo::new(rate, channels, self.speeds().0, self.key.get()));
         let mut tempos = self.tempos.borrow_mut();
         tempos.retain(|(_, tempo)| Arc::strong_count(tempo) > 1);
+        let before = tempos.last().filter(|_| joined).map(|(_, tempo)| tempo.clone());
         tempos.push((self.started.get(), tempo.clone()));
         let jump = Arc::new(Jump::new());
         self.jumps.borrow_mut().push((self.started.get(), jump.clone()));
@@ -1598,6 +1600,10 @@ impl Player {
         let channels = rodio::ChannelCount::new(channels).unwrap_or(rodio::ChannelCount::MIN);
         let fitted = Fit::new(resampled, channels, self.shared.clone());
         let stretched = Stretch::new(fitted, tempo, audio.wait.clone());
+        let stretched = match before {
+            Some(before) => stretched.joining(&before),
+            None => stretched,
+        };
         let limited = Limit::new(stretched, held.clone());
         let Deck { fade, dip, volume, .. } = &self.decks[deck];
         let leaping = Leap { source: limited, jump, wait: audio.wait, silent: false, level: 1., given: 0 };
@@ -1657,7 +1663,7 @@ impl Player {
         }
         let (rate, channels) = self.layout;
         let left = (silence * rate as f32).ceil() as usize * channels as usize;
-        let song = self.chain(audio, self.active.get(), gain_db);
+        let song = self.chain(audio, self.active.get(), gain_db, false);
         deck.player.append(Late { source: song, left, dip: deck.dip.clone() });
         deck.player.play();
         self.current.set(self.started.get());
@@ -1721,10 +1727,11 @@ impl Player {
         }
     }
 
-    /// Line a track up to follow the current one with no gap.
+    /// Line a track up to follow the current one with no gap. In another key than
+    /// the songs' own it takes over about a tenth of a second before its first sound.
     pub fn queue(&self, audio: Audio, gain_db: f32) {
         let deck = self.active.get();
-        self.decks[deck].player.append(self.chain(audio, deck, gain_db));
+        self.decks[deck].player.append(self.chain(audio, deck, gain_db, true));
     }
 
     /// How many tracks the current deck holds: the playing one plus any queued.
@@ -2323,7 +2330,7 @@ mod tests {
     fn a_surround_aac_song_is_mixed_like_any_other() {
         let player = player(48_000);
         let song = Audio::from_bytes(include_bytes!("testdata/aac-5.1.m4a").to_vec()).unwrap();
-        let out: Vec<f32> = player.chain(song, 0, 0.).collect();
+        let out: Vec<f32> = player.chain(song, 0, 0., false).collect();
         // Each side has its front, the centre and its surround, and no LFE.
         assert_eq!(tones_in(&out, 2, 48_000), [[300., 700., 900.], [500., 700., 1100.]]);
     }
@@ -2448,7 +2455,7 @@ mod tests {
         // Steady sound: stereo and 5.1 louder on the left, so that Mono shows.
         let songs = [(1, vec![0.4]), (2, vec![0.4, 0.2]), (6, vec![0.4, 0.2, 0., 0., 0., 0.])];
         let heard = |channels: u16, frame: &Vec<f32>| -> (f32, f32) {
-            let out: Vec<f32> = player.chain(audio(48_000, channels, frame.repeat(4_800)), 0, 0.).collect();
+            let out: Vec<f32> = player.chain(audio(48_000, channels, frame.repeat(4_800)), 0, 0., false).collect();
             assert_eq!(out.len(), 9_600, "{channels} channels");
             let last = &out[out.len() - 2..];
             assert!(out.chunks(2).all(|frame| frame == last), "{channels} channels: steady all through");
@@ -2523,14 +2530,14 @@ mod tests {
     fn a_fade_turns_down_a_limited_song() {
         let player = player(48_000);
         player.decks[0].fade.put(0.5);
-        let out: Vec<f32> = player.chain(Audio::of(Box::new(tone(1000., 2))), 0, TO_TWICE_FULL).collect();
+        let out: Vec<f32> = player.chain(Audio::of(Box::new(tone(1000., 2))), 0, TO_TWICE_FULL, false).collect();
         assert!((peak(&out) - 0.5).abs() < 0.01, "{}", peak(&out));
     }
 
     #[test]
     fn two_boosted_decks_in_a_crossfade_stay_within_full_volume() {
         let player = player(48_000);
-        let chain = |deck| player.chain(Audio::of(Box::new(tone(1000., 2))), deck, TO_TWICE_FULL);
+        let chain = |deck| player.chain(Audio::of(Box::new(tone(1000., 2))), deck, TO_TWICE_FULL, false);
         let (mut old, new) = (chain(0), chain(1));
         // One that has not begun would not begin any more.
         old.by_ref().take(2).for_each(drop);
@@ -2784,7 +2791,7 @@ mod tests {
         let full = vec![Band::peak(300., 3., 1.); MOST + 1];
         for channels in [1, 2, 6] {
             let player = player(RATE);
-            let mut chain = player.chain(audio(RATE, channels, noise(channels, RATE as usize)), 0, 0.);
+            let mut chain = player.chain(audio(RATE, channels, noise(channels, RATE as usize)), 0, 0., false);
             // Until there is as much in the visualiser's copy as it keeps.
             chain.by_ref().take(RATE as usize / 2).for_each(drop);
             for effects in [
@@ -2811,7 +2818,7 @@ mod tests {
             for begins in [0., 6.] {
                 let player = player(rate);
                 player.set_key(begins);
-                let mut chain = player.chain(audio(rate, 2, noise(2, rate as usize * 12)), 0, 0.);
+                let mut chain = player.chain(audio(rate, 2, noise(2, rate as usize * 12)), 0, 0., false);
                 // Until there is as much in every buffer as it gets.
                 chain.by_ref().take(rate as usize).for_each(drop);
                 for (nth, (speed, key)) in changes.into_iter().enumerate() {
@@ -3179,7 +3186,7 @@ mod tests {
     fn the_chain_hands_over_sound_in_the_outputs_channels() {
         let player = player(48_000);
         for channels in [1, 2, 6] {
-            let mut chain = player.chain(audio(44_100, channels, noise(channels, 4_410)), 0, 0.);
+            let mut chain = player.chain(audio(44_100, channels, noise(channels, 4_410)), 0, 0., false);
             assert_eq!(chain.channels().get(), 2, "{channels} channels, before the first sample");
             assert_eq!(chain.sample_rate().get(), 48_000);
             let mut samples = 0;
@@ -3604,9 +3611,10 @@ mod tests {
                 let (there, before) = (tone_level(part, 48_000, hz), tone_level(part, 48_000, 440.));
                 assert!(there > 0.1 && (there > 1.5 * before || key == 0.5), "{key} from {from}: {there} at {hz} Hz, {before} at 440");
             }
-            // Only for an instant is it quiet there.
-            let quiet = sound[1_000..94_600].chunks(48).filter(|part| part.iter().all(|x| x.abs() < 0.07)).count();
-            assert!(quiet <= 6, "{key}: quiet for {quiet} ms");
+            // It is as loud there as anywhere.
+            let peaks = sound[4_800..91_200].chunks(480).map(|part| part.iter().fold(0f32, |most, x| most.max(x.abs())));
+            let (least, most) = peaks.fold((1f32, 0f32), |(least, most), peak| (least.min(peak), most.max(peak)));
+            assert!(least > 0.9 * most, "{key}: from {least} to {most}");
         }
     }
 
@@ -3741,10 +3749,10 @@ mod tests {
             let (first, _sound) = rodio::Player::new();
             let (second, _silent) = rodio::Player::new();
             let player = on_decks(first, second, output(rate));
-            assert_a_seek_keeps_the_sides(player.chain(Audio::of(Box::new(sides())), 0, 0.));
+            assert_a_seek_keeps_the_sides(player.chain(Audio::of(Box::new(sides())), 0, 0., false));
             // Six channels whose mix is above nothing on the left and below it on the right.
             let surround = (0..2 * RATE).flat_map(|_| [0.5, -0.5, 0.1, 0., 0.2, -0.3]).collect();
-            assert_a_seek_keeps_the_sides(player.chain(audio(RATE, 6, surround), 0, 0.));
+            assert_a_seek_keeps_the_sides(player.chain(audio(RATE, 6, surround), 0, 0., false));
         }
     }
 
@@ -4850,7 +4858,7 @@ mod tests {
     #[test]
     fn a_soft_jump_asks_for_no_room() {
         let player = player(RATE);
-        let mut chain = player.chain(audio(RATE, 2, noise(2, 4 * RATE as usize)), 0, 0.);
+        let mut chain = player.chain(audio(RATE, 2, noise(2, 4 * RATE as usize)), 0, 0., false);
         chain.by_ref().take(RATE as usize / 2).for_each(drop);
         let jump = player.jumps.borrow()[0].1.clone();
         let before = ASKED.get();

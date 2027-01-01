@@ -15,8 +15,10 @@
 //! from the first frame to the last. What the stretcher hears before the one
 //! and after the other is the song mirrored there: next to silence it would go
 //! down, and a wave that is not at zero just there would click, as it seldom is
-//! where songs join and after a jump. The waves of two songs that join do not
-//! meet any more then, and both are quiet for an instant.
+//! where songs join and after a jump. The waves of two songs would not meet any
+//! more then, and both would be quiet for an instant. So where one joins another
+//! without a gap, the stretcher does not hear the end of the first at all: it
+//! goes over to the second and plays on, as if the two were one (see `Left`).
 //!
 //! Stretching moves the parts of a sound against each other, and where they
 //! lay flat under full volume, as in most loud songs, they now stand out by up
@@ -120,6 +122,23 @@ pub struct Tempo {
     /// Making one takes milliseconds, so the player does that.
     ready: Mutex<Option<Box<Stretcher>>>,
     made: AtomicBool,
+    /// Shared with the stage of the song behind this one, if that is to join it.
+    left: Arc<Mutex<Left>>,
+}
+
+/// What a song in another key leaves to the one that joins it: its stretcher,
+/// which has yet to hear what comes next, and the end of the song, which has
+/// yet to be heard from it. That is about a tenth of a second, and it counts as
+/// the next song's, whose place stands at zero meanwhile.
+#[derive(Default)]
+struct Left {
+    /// `None` where it leaves nothing.
+    stretcher: Option<Box<Stretcher>>,
+    sound: VecDeque<f32>,
+    /// As in `Raw` and `Stretch`.
+    first: u64,
+    at: f64,
+    gain: Option<f32>,
 }
 
 impl Tempo {
@@ -134,6 +153,7 @@ impl Tempo {
             place: AtomicU64::new(0),
             ready: Mutex::new(None),
             made: AtomicBool::new(false),
+            left: Arc::default(),
         };
         tempo.set(speed, key);
         tempo
@@ -205,6 +225,8 @@ struct Stretcher {
     opening: Vec<f32>,
     opens: usize,
     input: Vec<f32>,
+    /// It has heard something after the song's end.
+    past: bool,
 }
 
 impl Stretcher {
@@ -238,6 +260,7 @@ impl Stretcher {
             opening: Vec::with_capacity(opens * channels as usize),
             opens,
             input: Vec::with_capacity(16_384),
+            past: false,
         })
     }
 
@@ -324,6 +347,7 @@ impl Stretcher {
         self.speed = f32::NAN;
         self.paces.clear();
         self.made = 0.;
+        self.past = false;
         self.opening.clear();
         Ok(())
     }
@@ -338,7 +362,7 @@ impl Stretcher {
         if due > made {
             let mut opening = std::mem::take(&mut self.opening);
             opening.resize(due, 0.);
-            let result = self.make(&mut opening[made..], raw);
+            let result = self.make(&mut opening[made..], false, raw);
             self.opening = opening;
             result?;
         }
@@ -349,13 +373,14 @@ impl Stretcher {
     fn run_to(&mut self, to: f64, raw: &mut Raw<impl rodio::Source>) -> Result<(), SessionError> {
         let mut unheard = [0.; 2];
         while self.position() < to {
-            self.make(&mut unheard[..self.channels], raw)?;
+            self.make(&mut unheard[..self.channels], false, raw)?;
         }
         Ok(())
     }
 
-    /// Fill `out`, whole frames of it.
-    fn make(&mut self, out: &mut [f32], raw: &mut Raw<impl rodio::Source>) -> Result<(), SessionError> {
+    /// Fill `out`, whole frames of it, and give how many samples that are. Fewer
+    /// only if it is `joined`: then it stops where it would hear the song's end.
+    fn make(&mut self, out: &mut [f32], joined: bool, raw: &mut Raw<impl rodio::Source>) -> Result<usize, SessionError> {
         let mut made = 0;
         while made < out.len() {
             if self.session.output_ready() > 0 {
@@ -369,6 +394,11 @@ impl Stretcher {
                 ProcessStatus::NeedSource => {
                     let request = self.session.source_request().ok_or(SessionError::InvalidState)?;
                     let from = self.origin + request.start_frame as i64;
+                    let past = !raw.read_to((from + request.frames as i64).max(0) as u64);
+                    if past && joined {
+                        return Ok(made);
+                    }
+                    self.past |= past;
                     raw.copy(from, request.frames, self.key != 0., &mut self.input);
                     self.session.supply(request, &self.input)?;
                 }
@@ -377,7 +407,7 @@ impl Stretcher {
             }
             while self.session.next_applied().is_some() {}
         }
-        Ok(())
+        Ok(made)
     }
 }
 
@@ -525,6 +555,12 @@ pub(crate) struct Stretch<S> {
     /// They are only counted from there, as a new speed or key would else cut
     /// it off in the middle of that.
     last: Option<usize>,
+    /// What the song before leaves, if this one is to join it. Looked at once.
+    before: Option<Arc<Mutex<Left>>>,
+    /// The frame this song begins with: not the first where it joined another.
+    begins: f64,
+    /// The stretcher is to go on in the next song.
+    goes_on: bool,
     /// The next frame to be heard. A whole one, but while stretching.
     at: f64,
     /// Frames ready to be handed out, and how many samples of them have been.
@@ -567,6 +603,9 @@ impl<S: rodio::Source> Stretch<S> {
             joins: None,
             stretching: false,
             last: None,
+            before: None,
+            begins: 0.,
+            goes_on: false,
             at: 0.,
             block: Vec::with_capacity(room(BLEND + 2. * SHIFT) * channels),
             given: 0,
@@ -580,6 +619,11 @@ impl<S: rodio::Source> Stretch<S> {
         }
     }
 
+    /// Join the song of this `Tempo`, which is to be heard right before.
+    pub fn joining(self, before: &Tempo) -> Self {
+        Self { before: Some(before.left.clone()), ..self }
+    }
+
     fn frames(&self, secs: f64) -> usize {
         (secs * self.rate) as usize
     }
@@ -588,6 +632,9 @@ impl<S: rodio::Source> Stretch<S> {
     fn fill(&mut self) -> bool {
         // Zero, but for a seek that came in the middle of a frame.
         self.given %= self.raw.channels;
+        if let Some(before) = self.before.take() {
+            self.go_on_from(&before);
+        }
         let (speed, key) = (self.tempo.speed(), self.tempo.key());
         let plain = speed == 1. && key == 0.;
         if plain {
@@ -614,12 +661,41 @@ impl<S: rodio::Source> Stretch<S> {
                 }
             }
         }
-        if self.block.is_empty() && !self.plain() {
+        if self.block.is_empty() && !self.goes_on && !self.plain() {
             return false;
         }
         self.turn_down(plain);
         self.raw.forget((self.at as u64).saturating_sub(self.frames(KEPT) as u64));
-        true
+        if std::mem::take(&mut self.goes_on) {
+            self.leave_to_next();
+        }
+        !self.block.is_empty()
+    }
+
+    /// Leave what there is to the song that joins this one, which is over with
+    /// the block in hand.
+    fn leave_to_next(&mut self) {
+        let (at, end) = (self.at, self.raw.end() as f64);
+        self.at = self.place;
+        self.count(end);
+        self.stretching = false;
+        // Nobody else has it just now: the next song looks after this one is over.
+        if let Ok(mut left) = self.tempo.left.try_lock() {
+            (left.first, left.at, left.gain) = (self.raw.first, at, self.gain);
+            left.stretcher = self.stretcher.take();
+            std::mem::swap(&mut left.sound, &mut self.raw.sound);
+        }
+    }
+
+    /// Go on with what the song before has left.
+    fn go_on_from(&mut self, before: &Mutex<Left>) {
+        let Ok(mut left) = before.try_lock() else { return };
+        let Some(stretcher) = left.stretcher.take() else { return };
+        self.stretcher = Some(stretcher);
+        self.stretching = true;
+        (self.raw.first, self.at, self.gain) = (left.first, left.at, left.gain);
+        std::mem::swap(&mut left.sound, &mut self.raw.sound);
+        self.begins = self.raw.end() as f64;
     }
 
     /// Bring the block in hand to the level of plain sound, or of stretched.
@@ -726,7 +802,8 @@ impl<S: rodio::Source> Stretch<S> {
             return self.leave(stretcher, self.at.round() as i64, long);
         }
         let near = long + 2 * shift + BLOCK;
-        if !self.raw.read_to((self.at + near as f64 * stretcher.fastest()).ceil() as u64) {
+        let joined = key != 0. && !stretcher.past && Arc::strong_count(&self.tempo.left) > 1;
+        if !joined && !self.raw.read_to((self.at + near as f64 * stretcher.fastest()).ceil() as u64) {
             // The plain sound comes in so that both would be at the end at once.
             let end = self.raw.end();
             let left = stretcher.takes((end as f64 - self.at).max(0.)).round() as usize;
@@ -744,7 +821,9 @@ impl<S: rodio::Source> Stretch<S> {
             }
         }
         self.block.resize(BLOCK * self.raw.channels, 0.);
-        stretcher.make(&mut self.block, &mut self.raw)?;
+        let made = stretcher.make(&mut self.block, joined, &mut self.raw)?;
+        self.goes_on = made < self.block.len();
+        self.block.truncate(made);
         self.count(stretcher.at());
         Ok(())
     }
@@ -754,7 +833,7 @@ impl<S: rodio::Source> Stretch<S> {
     fn run_out(&mut self, stretcher: &mut Stretcher, left: usize) -> Result<(), SessionError> {
         let (edge, channels) = (self.frames(EDGE) as f32, self.raw.channels);
         self.block.resize(left.min(BLOCK) * channels, 0.);
-        stretcher.make(&mut self.block, &mut self.raw)?;
+        stretcher.make(&mut self.block, false, &mut self.raw)?;
         for (i, frame) in self.block.chunks_mut(channels).enumerate() {
             frame.iter_mut().for_each(|sample| *sample *= ((left - 1 - i) as f32 / edge).min(1.));
         }
@@ -772,7 +851,7 @@ impl<S: rodio::Source> Stretch<S> {
         let shift = self.frames(SHIFT);
         let channels = self.raw.channels;
         self.block.resize(long * channels, 0.);
-        stretcher.make(&mut self.block, &mut self.raw)?;
+        stretcher.make(&mut self.block, false, &mut self.raw)?;
 
         let first = (plain - shift as i64).max(0);
         self.raw.read_to(first as u64 + (long + 2 * shift) as u64);
@@ -811,7 +890,7 @@ impl<S: rodio::Source> Stretch<S> {
         while let Some((_, silent)) = self.raw.silences.pop_front_if(|(frame, _)| *frame as f64 <= self.place) {
             self.silent = silent;
         }
-        let since = Duration::from_nanos((self.place * 1e9 / self.rate) as u64);
+        let since = Duration::from_nanos(((self.place - self.begins) * 1e9 / self.rate) as u64);
         self.told = self.told.max((self.jumped + since).saturating_sub(self.silent));
         self.tempo.place.store(self.told.as_nanos() as u64, Ordering::Relaxed);
     }
@@ -867,6 +946,13 @@ impl<S: rodio::Source> rodio::Source for Stretch<S> {
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         self.raw.source.try_seek(pos)?;
+        // The next song does not go on from here after all.
+        if let Ok(mut left) = self.tempo.left.try_lock() && let Some(stretcher) = left.stretcher.take() {
+            self.stretcher = Some(stretcher);
+            std::mem::swap(&mut left.sound, &mut self.raw.sound);
+        }
+        self.before = None;
+        self.begins = 0.;
         self.raw.sound.clear();
         self.raw.first = 0;
         self.raw.silences.clear();
@@ -1415,6 +1501,61 @@ mod tests {
                 assert_eq!(tempo.place().as_millis(), 500);
             }
         }
+    }
+
+    /// Two halves of one song, the second joining the first, and what each is heard of.
+    fn in_halves(whole: &SamplesBuffer, at: usize, speed: f32, key: f32) -> [Vec<f32>; 2] {
+        let (rate, channels) = (whole.sample_rate().get(), whole.channels().get());
+        let whole: Vec<f32> = whole.clone().collect();
+        let (one, two) = whole.split_at(at * channels as usize);
+        let tempos = [(); 2].map(|()| Arc::new(Tempo::new(rate, channels, speed, key)));
+        let second = Stretch::new(buffer(rate, channels, two.to_vec()), tempos[1].clone(), None).joining(&tempos[0]);
+        let first = Stretch::new(buffer(rate, channels, one.to_vec()), tempos[0].clone(), None).collect();
+        let heard = [first, second.collect()];
+        for (tempo, half) in tempos.iter().zip([one, two]) {
+            let secs = half.len() as f64 / channels as f64 / rate as f64;
+            assert!((tempo.place().as_secs_f64() - secs).abs() < 1e-4, "{:?} of {secs}", tempo.place());
+        }
+        heard
+    }
+
+    #[test]
+    fn a_song_joins_another_in_any_key_as_if_they_were_one() {
+        for rate in [44_100, 96_000] {
+            for (speed, key) in [(1., -6.), (1., 0.5), (1., 6.), (1.5, 3.), (4., 6.), (0.25, -2.)] {
+                let whole = tone(440., rate, 2, 4.);
+                // Also where there is next to nothing of one of them.
+                for at in [rate as usize, rate as usize * 4 - 300] {
+                    let halves = in_halves(&whole, at, speed, key);
+                    let unbroken: Vec<f32> = in_key(whole.clone(), speed, key).0.collect();
+                    let joined = halves.concat();
+                    // How many frames are left is rounded anew with each block, so
+                    // the way down at the very end may be one shorter.
+                    assert!(joined.len().abs_diff(unbroken.len()) <= 2);
+                    let end = unbroken.len() - (2. * EDGE * rate as f64) as usize * 2;
+                    let about = format!("{at} frames at {rate} Hz, {speed} times, {key}");
+                    assert!(joined[..end] == unbroken[..end], "{about}");
+                    assert!(joined[end..].iter().zip(&unbroken[end..]).all(|(a, b)| (a - b).abs() < 0.002), "{about}");
+                    // That much of the first is still to be heard as the second begins.
+                    let early = (at as f64 / speed as f64 - halves[0].len() as f64 / 2.) / rate as f64;
+                    assert!((0. ..0.25).contains(&(early * speed as f64)), "{early} s early at {rate} Hz, {speed} times, {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_that_was_to_go_on_in_the_next_can_be_gone_back_in() {
+        let [first, second] = [(); 2].map(|()| tone(440., RATE, 2, 1.));
+        let (mut first, tempo) = in_key(first, 1., 3.);
+        let mut second = in_key(second, 1., 3.).0.joining(&tempo);
+        assert!(Iterator::count(first.by_ref()) < RATE as usize * 2);
+        first.try_seek(Duration::from_millis(500)).unwrap();
+        let again = left(&first.by_ref().collect::<Vec<_>>());
+        assert!((pitch(&again[480..], RATE) - moved(440., 3.)).abs() < 2.);
+        let after = left(&second.by_ref().collect::<Vec<_>>());
+        assert!(after.len() > RATE as usize, "it goes on into the next all the same");
+        assert!(longest_step(&[again, after].concat()) < 0.05);
     }
 
     /// By then the stretcher has heard what comes after the song.
