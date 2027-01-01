@@ -122,7 +122,7 @@ impl Artist {
 }
 
 /// An artist as a source lists them, and the picture it has of them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SourceArtist {
     pub name: String,
     /// The server's own id for them, which it is asked about them by.

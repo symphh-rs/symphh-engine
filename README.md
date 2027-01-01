@@ -33,8 +33,9 @@ This is everything the player does that needs no window, as a Rust library:
 - **Lyrics.** From files, tags, servers and lrclib.net; timed lines; readings
   for Chinese, Japanese and Korean, with furigana from a Japanese dictionary;
   translation.
-- **What is kept.** Settings, sources, the saved queue, likes and playlists,
-  the play record, sign-in tokens, and telling a server what was played.
+- **What is kept.** Settings, sources and what was last read of each, so that
+  the library is there at once, the saved queue, likes and playlists, the play
+  record, sign-in tokens, and telling a server what was played.
   A file of settings, sources, likes and playlists, plays or the queue that
   cannot be read is never written over, and one odd setting costs only itself.
 

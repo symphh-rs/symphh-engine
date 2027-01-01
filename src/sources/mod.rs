@@ -768,6 +768,12 @@ pub(crate) fn store_cover(dest: &Path, bytes: &[u8]) -> Result<()> {
 /// on the disk, and only then given its name. The other name is this
 /// writer's own, so that two writing the same file each finish theirs.
 pub(crate) fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomically_if(dest, bytes, || Some(())).map(drop)
+}
+
+/// The same, with the name given only if `still` has an answer by then, which
+/// is kept until it has its name. False if it has none, and `dest` is as it was.
+pub(crate) fn write_atomically_if<T>(dest: &Path, bytes: &[u8], still: impl FnOnce() -> Option<T>) -> Result<bool> {
     use std::io::Write as _;
     static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let nth = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -775,9 +781,10 @@ pub(crate) fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
     let written = std::fs::File::create(&tmp).and_then(|mut file| {
         file.write_all(bytes)?;
         file.sync_all()?;
-        std::fs::rename(&tmp, dest)
+        let Some(_kept) = still() else { return Ok(false) };
+        std::fs::rename(&tmp, dest).map(|()| true)
     });
-    if written.is_err() {
+    if !matches!(written, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
     }
     Ok(written?)

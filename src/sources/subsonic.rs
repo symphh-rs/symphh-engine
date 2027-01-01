@@ -69,7 +69,7 @@ pub(super) fn encode(value: &str) -> String {
 }
 
 /// One of the playlists a server keeps.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
 pub struct PlaylistInfo {
     pub id: String,
     pub name: String,

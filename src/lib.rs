@@ -51,6 +51,7 @@ pub mod resample;
 pub mod romanize;
 pub mod scrobble;
 pub mod secrets;
+pub mod shelf_store;
 pub mod sources;
 pub mod stretch;
 pub mod visualizer;
