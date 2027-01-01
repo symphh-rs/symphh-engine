@@ -1596,19 +1596,23 @@ impl Player {
         (0..DECKS).min_by(|a, b| self.loudness(*a).total_cmp(&self.loudness(*b))).unwrap_or(0)
     }
 
+    /// A song that is skipped before its first sound is as good as gone. So it
+    /// is not taken for a loud one, and its deck is free for the next.
+    fn leave_unheard(&self) {
+        if !self.finished() && self.sounding().is_none() {
+            let Deck { player, fade, .. } = self.deck();
+            player.stop();
+            fade.put(0.);
+        }
+    }
+
     /// Have all that sounds go down within so many seconds, to end there, and
     /// give how long that takes.
     fn go_down(&self, seconds: f32) -> f32 {
-        let unheard = !self.finished() && self.sounding().is_none();
+        self.leave_unheard();
         let mut takes = 0f32;
-        for (n, Deck { player, fade, dip, .. }) in self.decks.iter().enumerate() {
+        for Deck { player, fade, dip, .. } in &self.decks {
             if player.empty() {
-                continue;
-            }
-            if unheard && n == self.active.get() {
-                // Skipped before its first sound.
-                player.stop();
-                fade.put(0.);
                 continue;
             }
             // One that is fading out already is not held up.
@@ -1621,6 +1625,7 @@ impl Player {
 
     /// Have all that sounds fade out for a song that fades in.
     fn make_way(&self, crossfade: f32) {
+        self.leave_unheard();
         let loudest = (0..DECKS).max_by(|a, b| self.loudness(*a).total_cmp(&self.loudness(*b))).unwrap_or(0);
         for (n, deck) in self.decks.iter().enumerate() {
             let seconds = if n != loudest {
@@ -4152,6 +4157,25 @@ mod tests {
         assert!((3_500..3_900).contains(&quiet), "both were half way down: {quiet}");
         assert!(out.ends_with(&[0.25, 0.25]) && out.iter().all(|x| *x <= 0.2501));
         assert_eq!(busy(&player), 1);
+    }
+
+    /// Until it begins, the new one is not the loudest: another that is then
+    /// blended to does not take the place of one that still sounds.
+    #[test]
+    fn a_blend_to_another_before_a_soft_skip_is_done_is_clean() {
+        let system = System::default();
+        let player = system.player();
+        player.set_cuts(0.15, 0.);
+        player.play(hum(50., 9), 0., 0.);
+        let mut out = system.hear(24_240);
+        player.play(hum(40., 9), 0., 1.);
+        out.extend(system.hear(24_000));
+        player.play(hum(30., 9), 0., 0.);
+        out.extend(system.hear(1_200));
+        out.extend(while_heard(&system, || player.play(hum(45., 9), 0., 1.)));
+        out.extend(system.hear(57_600));
+        assert_no_click(&out, 48_000, 2, "a blend in a soft skip");
+        assert_eq!((busy(&player), player.loaded()), (1, 1));
     }
 
     #[test]
