@@ -32,7 +32,7 @@ use rodio::{DeviceSinkBuilder, DeviceSinkError, DeviceTrait as _, MixerDeviceSin
 use serde::{Deserialize, Serialize};
 
 use crate::ahead::{Ahead, Wait};
-use crate::channels::{Crossfeed, Fit, Surround, carrying};
+use crate::channels::{Crossfeed, Feed, Fit, Surround, carrying};
 use crate::equaliser::{Band, Biquad, MOST, MOST_FILTERS};
 use crate::limiter::{Held, Limit};
 use crate::resample::{LONGEST_SPAN, Layout, Resample, Resampling};
@@ -282,6 +282,7 @@ const GAIN_GLIDE: f32 = 0.05;
 const CROSSING: f32 = 0.03;
 
 /// A factor on its way to another one, a little with every frame.
+#[derive(Clone, Copy)]
 pub(crate) struct Glide {
     now: f32,
     goal: f32,
@@ -355,6 +356,13 @@ impl Filters {
         }
     }
 
+    /// Become what `other` is, in the room there is.
+    fn copy(&mut self, other: &Self) {
+        self.parametric = other.parametric;
+        self.bands.clone_from(&other.bands);
+        self.filters.clone_from(&other.filters);
+    }
+
     fn run(&mut self, channel: usize, sample: f32) -> f32 {
         let each = self.bands.len();
         if each == 0 {
@@ -367,6 +375,22 @@ impl Filters {
     fn forget(&mut self) {
         self.filters.iter_mut().for_each(Biquad::forget);
     }
+}
+
+/// What a song's filters were at when it ended, and the layout they were for.
+/// A song that joins it goes on from there: a filter that starts anew in the
+/// middle of a sound clicks.
+struct Ended {
+    layout: (u16, u32),
+    filters: Filters,
+}
+
+/// What is left of a song for one that joins it. The stretcher has its own
+/// way for that, see `Tempo`.
+#[derive(Clone)]
+struct Ends {
+    filters: Arc<Mutex<Ended>>,
+    feed: Arc<Mutex<Feed>>,
 }
 
 /// Applies levelling, the equaliser, the bass and the treble to a source.
@@ -392,6 +416,10 @@ struct Dsp<S> {
     /// are heard as well, less and less.
     before: Filters,
     crossing: u32,
+    /// Where the song this one joins has left its filters, until the first
+    /// frame, and where this one leaves them.
+    joins: Option<Arc<Mutex<Ended>>>,
+    leaves: Option<Arc<Mutex<Ended>>>,
     /// One processed frame waiting to be handed out, and how much of it has been.
     frame: Vec<f32>,
     given: usize,
@@ -414,8 +442,26 @@ impl<S: rodio::Source> Dsp<S> {
             filters: Filters::with_room(channels),
             before: Filters::with_room(channels),
             crossing: 0,
+            joins: None,
+            leaves: None,
             frame: Vec::with_capacity(channels as usize),
             given: 0,
+        }
+    }
+
+    /// Go on with the filters of the song before this one, when it has one.
+    fn go_on(&mut self, layout: (u16, u32)) {
+        let Some(before) = self.joins.take() else { return };
+        // Nobody else has it by now: that song is over.
+        if let Ok(ended) = before.try_lock() && ended.layout == layout {
+            self.filters.copy(&ended.filters);
+        }
+    }
+
+    fn leave(&self) {
+        if let Some(leaves) = &self.leaves && let Ok(mut ended) = leaves.try_lock() {
+            ended.layout = self.layout;
+            ended.filters.copy(&self.filters);
         }
     }
 
@@ -453,13 +499,17 @@ impl<S: rodio::Source> Dsp<S> {
         for _ in 0..channels {
             match self.source.next() {
                 Some(sample) => self.frame.push(sample),
-                None if self.frame.is_empty() => return false,
+                None if self.frame.is_empty() => {
+                    self.leave();
+                    return false;
+                }
                 None => self.frame.push(0.),
             }
         }
         // Zero, but for a seek that came in the middle of a frame.
         self.given %= channels as usize;
 
+        self.go_on((channels, rate));
         self.follow(channels, rate);
         let gain = self.level.step();
         let before = self.crossing as f32 / (CROSSING * rate as f32).round().max(1.);
@@ -514,6 +564,7 @@ impl<S: rodio::Source> rodio::Source for Dsp<S> {
         // rodio may seek in the middle of a frame. What is left of it goes, but
         // `given` stays, so that the next sample is for the channel whose turn it is.
         self.frame.clear();
+        self.joins = None;
         self.filters.forget();
         self.crossing = 0;
         Ok(())
@@ -1428,6 +1479,8 @@ pub struct Player {
     tempos: RefCell<Vec<(u64, Arc<Tempo>)>>,
     /// Where each song is to jump, by its number.
     jumps: RefCell<Vec<(u64, Arc<Jump>)>>,
+    /// What the song that was made ready last leaves for one that joins it.
+    ends: RefCell<Option<Ends>>,
     /// Whether all was stopped since the last song was put on.
     stopped: Cell<bool>,
     /// How many seconds the sound takes for a skip and for a jump.
@@ -1559,6 +1612,7 @@ impl Player {
             waits: RefCell::default(),
             tempos: RefCell::default(),
             jumps: RefCell::default(),
+            ends: RefCell::default(),
             stopped: Cell::new(false),
             cuts: Cell::new((0., 0.)),
             speed: Cell::new(1.),
@@ -1587,18 +1641,24 @@ impl Player {
         let gain = Arc::new(Gain::new(gain_db));
         self.gains.borrow_mut().push((self.started.get(), gain.clone()));
         self.waits.borrow_mut().extend(audio.wait.clone().map(|wait| (self.started.get(), wait)));
-        let processed = Dsp::new(audio.sound, self.shared.clone(), gain);
         let (rate, channels) = self.layout;
+        let ends = Ends {
+            filters: Arc::new(Mutex::new(Ended { layout: (0, 0), filters: Filters::with_room(audio.sound.channels().get()) })),
+            feed: Arc::new(Mutex::new(Feed::new(rate))),
+        };
+        let processed = Dsp::new(audio.sound, self.shared.clone(), gain);
         let tempo = Arc::new(Tempo::new(rate, channels, self.speeds().0, self.key.get()));
         let mut tempos = self.tempos.borrow_mut();
         tempos.retain(|(_, tempo)| Arc::strong_count(tempo) > 1);
         let before = tempos.last().filter(|_| joined).map(|(_, tempo)| tempo.clone());
+        let ended = self.ends.replace(Some(ends.clone())).filter(|_| before.is_some());
+        let processed = Dsp { joins: ended.as_ref().map(|ends| ends.filters.clone()), leaves: Some(ends.filters), ..processed };
         tempos.push((self.started.get(), tempo.clone()));
         let jump = Arc::new(Jump::new());
         self.jumps.borrow_mut().push((self.started.get(), jump.clone()));
         let resampled = Resample::new(processed, rate, self.shared.clone(), layout.clone());
         let channels = rodio::ChannelCount::new(channels).unwrap_or(rodio::ChannelCount::MIN);
-        let fitted = Fit::new(resampled, channels, self.shared.clone());
+        let fitted = Fit::new(resampled, channels, self.shared.clone()).joining(ended.map(|ends| ends.feed), ends.feed);
         let stretched = Stretch::new(fitted, tempo, audio.wait.clone());
         let stretched = match before {
             Some(before) => stretched.joining(&before),
@@ -3615,6 +3675,55 @@ mod tests {
             let peaks = sound[4_800..91_200].chunks(480).map(|part| part.iter().fold(0f32, |most, x| most.max(x.abs())));
             let (least, most) = peaks.fold((1f32, 0f32), |(least, most), peak| (least.min(peak), most.max(peak)));
             assert!(least > 0.9 * most, "{key}: from {least} to {most}");
+        }
+    }
+
+    /// Through the filters, the crossfeed and the stretcher: two halves of a song
+    /// that join sound as the whole of it does.
+    #[test]
+    fn halves_of_a_song_join_as_if_they_were_one() {
+        let sides = |i: usize| {
+            let wave = |hz: f32| 0.1 * (std::f32::consts::TAU * hz * i as f32 / 48_000. + 0.9).sin();
+            [wave(60.) + wave(440.), wave(200.)]
+        };
+        let whole: Vec<f32> = (0..72_000).flat_map(sides).collect();
+        let fed = Effects { crossfeed: Crossfeed::Strong, ..Effects::default() };
+        for (effects, key) in [
+            (a_shelf(), 0.),
+            (tone_set(6., -6.), 0.),
+            (fed.clone(), 0.),
+            (Effects { crossfeed: Crossfeed::Light, ..a_shelf() }, 3.),
+            (Effects::default(), -4.),
+        ] {
+            let heard = |parts: &[&[f32]]| {
+                let system = System::default();
+                let player = system.player();
+                player.set_effects(&effects);
+                player.set_key(key);
+                player.play(audio(48_000, 2, parts[0].to_vec()), 0., 0.);
+                parts[1..].iter().for_each(|part| player.queue(audio(48_000, 2, part.to_vec()), 0.));
+                let heard = system.hear(72_000);
+                assert!(system.hear(480).iter().all(|sample| *sample == 0.) && player.finished());
+                heard
+            };
+            let (one, two) = whole.split_at(40_001 * 2);
+            assert!(bits(&heard(&[one, two])) == bits(&heard(&[&whole])), "{effects:?}, {key}");
+        }
+    }
+
+    #[test]
+    fn a_song_that_another_joins_asks_for_no_room_at_its_end() {
+        for key in [0., 3.] {
+            let player = player(RATE);
+            player.set_key(key);
+            player.set_effects(&Effects { crossfeed: Crossfeed::Strong, ..a_shelf() });
+            let [mut first, mut second] =
+                [false, true].map(|joined| player.chain(audio(RATE, 2, noise(2, RATE as usize)), 0, 0., joined));
+            first.by_ref().take(RATE as usize / 2).for_each(drop);
+            let before = ASKED.get();
+            while first.next().is_some() {}
+            assert_eq!(ASKED.get(), before, "{key}");
+            assert!(second.next().is_some());
         }
     }
 

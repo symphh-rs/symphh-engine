@@ -3,7 +3,7 @@
 //! rest, and can read a song out of step. A song with more than two channels
 //! is mixed down here, the centre and the surrounds into both sides.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -281,7 +281,7 @@ const DULLER: f32 = 700.;
 /// other ear in part, later and duller, and that part is taken from its own
 /// side. So the bass stays as loud as it was, and what is the same on both
 /// sides is not touched, as nothing goes over.
-struct Feed {
+pub(crate) struct Feed {
     share: Glide,
     /// By how much the right was above the left, for the time the way takes.
     late: Vec<f32>,
@@ -292,7 +292,7 @@ struct Feed {
 }
 
 impl Feed {
-    fn new(rate: u32) -> Self {
+    pub(crate) fn new(rate: u32) -> Self {
         let frames = (LATER * rate as f32).round().max(1.) as usize;
         let pace = 1. - (-std::f64::consts::TAU * f64::from(DULLER) / f64::from(rate)).exp();
         Self { share: Glide::at(0.), late: vec![0.; frames], at: 0, dull: 0., pace }
@@ -302,6 +302,12 @@ impl Feed {
     fn clear(&mut self) {
         self.late.fill(0.);
         self.dull = 0.;
+    }
+
+    /// Have on its way what `other` has.
+    fn go_on(&mut self, other: &Self) {
+        self.late.clone_from(&other.late);
+        (self.at, self.dull) = (other.at, other.dull);
     }
 
     /// Head for another share, to be there in so many frames.
@@ -355,6 +361,10 @@ pub struct Fit<S> {
     /// Whether the first two of the output's channels are a left and a right.
     pair: bool,
     feed: Feed,
+    /// Where the song this one joins has left its crossfeed, until the first
+    /// frame, and where this one leaves it.
+    joins: Option<Arc<Mutex<Feed>>>,
+    leaves: Option<Arc<Mutex<Feed>>>,
     /// How loud those two are after it, for Balance.
     levels: [Glide; 2],
     /// One frame as it was read, the frame made of it, and how much of that
@@ -382,10 +392,25 @@ impl<S: rodio::Source> Fit<S> {
             routes: Vec::new(),
             pair: false,
             feed,
+            joins: None,
+            leaves: None,
             levels: [1., 1.].map(Glide::at),
             read: Vec::new(),
             frame: Vec::new(),
             given: 0,
+        }
+    }
+
+    /// Go on with the crossfeed of the song before, where there is one, and
+    /// leave this one's to the next: both are for the output's rate.
+    pub(crate) fn joining(self, before: Option<Arc<Mutex<Feed>>>, leaves: Arc<Mutex<Feed>>) -> Self {
+        Self { joins: before, leaves: Some(leaves), ..self }
+    }
+
+    fn leave(&self) {
+        if let Some(leaves) = &self.leaves && let Ok(mut left) = leaves.try_lock() {
+            left.go_on(&self.feed);
+            left.share = self.feed.share;
         }
     }
 
@@ -397,13 +422,19 @@ impl<S: rodio::Source> Fit<S> {
         for _ in 0..from {
             match self.source.next() {
                 Some(sample) => self.read.push(sample),
-                None if self.read.is_empty() => return false,
+                None if self.read.is_empty() => {
+                    self.leave();
+                    return false;
+                }
                 None => self.read.push(0.),
             }
         }
 
         // Pick up changed settings; never wait for the UI thread to finish writing them.
         let asked = self.shared.newer(&mut self.seen, Asked::of).unwrap_or(self.asked);
+        if let Some(before) = self.joins.take() && let Ok(left) = before.try_lock() && !left.share.is_at(0.) {
+            self.feed.go_on(&left);
+        }
         if from != self.from {
             // Another layout begins as it is set; only a change of setting glides.
             self.from = from;
@@ -511,6 +542,7 @@ impl<S: rodio::Source> rodio::Source for Fit<S> {
         // rodio may seek in the middle of a frame. What is left of it goes, but
         // `given` stays, so that the next sample is for the channel whose turn it is.
         self.frame.clear();
+        self.joins = None;
         self.feed.clear();
         Ok(())
     }
