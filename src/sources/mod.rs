@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
@@ -41,18 +41,83 @@ pub enum ServerKind {
 /// What a track's server is told about its playing here.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PlayReport {
-    /// It has started, `at` seconds in.
-    Started { at: u32 },
+    /// It has started, this far in.
+    Started { at: Duration },
     /// It was paused, or goes on after a pause.
-    Paused { at: u32, paused: bool },
-    /// Nothing has changed: it still plays, or is still paused. Said now and
-    /// then, for servers that take silence to mean it is over.
-    Still { at: u32, paused: bool },
+    Paused { at: Duration, paused: bool },
+    /// It plays, or is paused, at this place. Said now and then, for servers
+    /// that take silence to mean it is over, and when the song was moved.
+    Still { at: Duration, paused: bool },
     /// It has been listened to for long enough to count as played. `started`
     /// is when the listening began, in milliseconds since 1970.
     Played { started: u64 },
-    /// It is over, `at` seconds in: it ended, or something else was put on.
-    Stopped { at: u32 },
+    /// It is over, this far in: it ended, or something else was put on.
+    Stopped { at: Duration },
+}
+
+impl PlayReport {
+    /// The same said a little later: by then a song that plays is further on.
+    pub fn later(self, by: Duration) -> Self {
+        match self {
+            PlayReport::Started { at } => PlayReport::Started { at: at + by },
+            PlayReport::Paused { at, paused: false } => PlayReport::Paused { at: at + by, paused: false },
+            PlayReport::Still { at, paused: false } => PlayReport::Still { at: at + by, paused: false },
+            unmoved => unmoved,
+        }
+    }
+}
+
+/// Somebody else with a song of the same server on.
+#[derive(Clone, Debug)]
+pub struct Listener {
+    pub source_id: String,
+    /// The name they sign in with.
+    pub user: String,
+    /// The app they listen with, as it calls itself.
+    pub player: String,
+    pub track: Track,
+    pub paused: bool,
+    /// How far into the song they were at the moment `seen`.
+    pub at: Duration,
+    /// 1.0 is the song's own speed.
+    pub speed: f32,
+    pub seen: Instant,
+    /// How far off `at` can be: half the time the answer took.
+    pub unsure: Duration,
+}
+
+impl Listener {
+    /// How far into the song they are by now.
+    pub fn place(&self, now: Instant) -> Duration {
+        let since = if self.paused { Duration::ZERO } else { now.saturating_duration_since(self.seen) };
+        let place = self.at + since.mul_f32(self.speed);
+        match self.track.secs {
+            0 => place,
+            secs => place.min(Duration::from_secs(secs as u64)),
+        }
+    }
+}
+
+/// Asks one server who listens to what on it. Kept from one question to the
+/// next, so that the connection is as well.
+pub struct Watch {
+    client: subsonic::Client,
+    source_id: String,
+}
+
+impl Watch {
+    /// `None` for a source that has nobody else on it, or cannot say.
+    pub fn on(source: &SourceConfig) -> Result<Option<Self>> {
+        let SourceKind::Subsonic { url, username } = &source.kind else { return Ok(None) };
+        let client = subsonic::Client::for_source(&source.id, url, username)?;
+        Ok(client.takes_reports()?.then(|| Self { client, source_id: source.id.clone() }))
+    }
+
+    /// Everybody but the user of this source, and only those whose songs they
+    /// may hear.
+    pub fn listeners(&self) -> Result<Vec<Listener>> {
+        self.client.listeners(&self.source_id)
+    }
 }
 
 /// A kind of audio a song can be in, as far as fetching and showing it go.
@@ -295,10 +360,10 @@ fn begin(source: &SourceConfig, locator: &Locator, copy: Option<Conversion>) -> 
 
 /// Tell a track's server how the track is playing here. A file on this
 /// computer has no server, and nothing is done for it.
-pub fn report(source: &SourceConfig, locator: &Locator, what: PlayReport, converted: bool) -> Result<()> {
+pub fn report(source: &SourceConfig, locator: &Locator, what: PlayReport, converted: bool, speed: f32) -> Result<()> {
     match (&source.kind, locator) {
         (SourceKind::Subsonic { url, username }, Locator::Subsonic(id)) => {
-            subsonic::Client::for_source(&source.id, url, username)?.report(id, what)
+            subsonic::Client::for_source(&source.id, url, username)?.report(id, what, speed)
         }
         (SourceKind::Jellyfin { url, user_id, .. }, Locator::Jellyfin(id)) => {
             jellyfin::Client::for_source(&source.id, url, user_id)?.report(id, what, converted)

@@ -3,11 +3,13 @@
 //! Auth uses the token scheme: `t = md5(password + salt)`. We keep only the
 //! salt and token, so the password itself is never stored.
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
-use super::{Codec, Conversion, Incoming, PlayReport, parse_iso8601};
+use super::{Codec, Conversion, Incoming, Listener, PlayReport, parse_iso8601};
 use serde::Deserialize;
 
 use crate::library::{Locator, SourceArtist, Track};
@@ -26,6 +28,15 @@ fn is_json(response: &ureq::http::Response<ureq::Body>) -> bool {
 /// How long the body of one JSON reply may take. Without a limit, a connection
 /// that goes silent part-way would be waited for without end.
 const JSON_BODY_TIME: Duration = Duration::from_secs(3 * 60);
+
+/// Whether the servers asked so far take `reportPlayback`, by address, and when
+/// they were asked. `None` is for one that gave no answer.
+static TAKES_REPORTS: Mutex<BTreeMap<String, (Option<bool>, Instant)>> = Mutex::new(BTreeMap::new());
+
+/// A server that does not take them may be a newer one the next time it is
+/// asked; one that did not answer may have been out of reach.
+const ASK_AGAIN: Duration = Duration::from_secs(5 * 60);
+const ASK_AGAIN_SOON: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Credentials {
@@ -378,17 +389,72 @@ impl Client {
         self.get_bytes("getCoverArt", &[("id", cover_id), ("size", "400")], 32 * 1024 * 1024)
     }
 
-    /// Tell the server how a song is playing here. Such a server has a place
-    /// for two things: that the song is on, which it shows and counts as
-    /// nothing, and that it was played, which it counts and may pass on to
-    /// Last.fm or ListenBrainz. It is told nothing else.
-    pub fn report(&self, song_id: &str, what: PlayReport) -> Result<()> {
+    /// Whether the server takes `reportPlayback`, which says all there is to
+    /// say about a song's playing, and so can tell the same of others. An
+    /// OpenSubsonic extension (`playbackReport`); Navidrome has it since 0.62.
+    pub fn takes_reports(&self) -> Result<bool> {
+        let known = TAKES_REPORTS.lock().unwrap_or_else(|held| held.into_inner()).get(&self.base).copied();
+        match known {
+            Some((Some(true), _)) => return Ok(true),
+            Some((Some(false), when)) if when.elapsed() < ASK_AGAIN => return Ok(false),
+            Some((None, when)) if when.elapsed() < ASK_AGAIN_SOON => bail!("{} did not say what it can do.", self.base),
+            _ => {}
+        }
+        let answer = self.get_json("getOpenSubsonicExtensions", &[]).map(|response| {
+            response.extensions.unwrap_or_default().iter().any(|extension| extension.name == "playbackReport")
+        });
+        let said = (answer.as_ref().ok().copied(), Instant::now());
+        TAKES_REPORTS.lock().unwrap_or_else(|held| held.into_inner()).insert(self.base.clone(), said);
+        answer
+    }
+
+    /// Who else has a song of this server on, and how far in they are.
+    pub fn listeners(&self, source_id: &str) -> Result<Vec<Listener>> {
+        let asked = Instant::now();
+        let response = self.get_json("getNowPlaying", &[])?;
+        Ok(listeners_from(response, source_id, &self.username, asked, Instant::now()))
+    }
+
+    /// Tell the server how a song is playing here, at this speed. One that
+    /// takes reports is told all of it. Any other has a place for two things:
+    /// that the song is on, which it shows and counts as nothing, and that it
+    /// was played, which it counts and may pass on to Last.fm or ListenBrainz.
+    /// That it was played is said in the same way to both.
+    pub fn report(&self, song_id: &str, what: PlayReport, speed: f32) -> Result<()> {
+        let state = match what {
+            PlayReport::Started { at } => Some(("playing", at)),
+            PlayReport::Paused { at, paused } | PlayReport::Still { at, paused } => {
+                Some((if paused { "paused" } else { "playing" }, at))
+            }
+            PlayReport::Stopped { at } => Some(("stopped", at)),
+            PlayReport::Played { .. } => None,
+        };
+        if let Some((state, at)) = state
+            && self.takes_reports().unwrap_or(false)
+        {
+            let (at, speed) = (at.as_millis().to_string(), speed.to_string());
+            return self
+                .get_json(
+                    "reportPlayback",
+                    &[
+                        ("mediaId", song_id),
+                        ("mediaType", "song"),
+                        ("positionMs", at.as_str()),
+                        ("state", state),
+                        ("playbackRate", speed.as_str()),
+                        // Or the server would count the song as played by itself,
+                        // and so count it twice.
+                        ("ignoreScrobble", "true"),
+                    ],
+                )
+                .map(|_| ());
+        }
         let number;
         let params = match what {
             // `position`, seconds into the song, is Navidrome's own: with it
             // the song is shown until it runs out. Other servers ignore it.
             PlayReport::Started { at } | PlayReport::Paused { at, paused: false } => {
-                number = at.to_string();
+                number = at.as_secs().to_string();
                 [("id", song_id), ("submission", "false"), ("position", number.as_str())]
             }
             PlayReport::Played { started } => {
@@ -428,6 +494,40 @@ struct Response {
     music_folders: Option<MusicFolders>,
     #[serde(rename = "artistInfo2")]
     artist_info2: Option<ArtistInfo>,
+    #[serde(rename = "openSubsonicExtensions")]
+    extensions: Option<Vec<Extension>>,
+    #[serde(rename = "nowPlaying")]
+    now_playing: Option<NowPlaying>,
+}
+
+/// Something a server can do beyond the original Subsonic calls.
+#[derive(Deserialize)]
+struct Extension {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct NowPlaying {
+    #[serde(default)]
+    entry: Vec<NowPlayingEntry>,
+}
+
+/// A song that somebody has on.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NowPlayingEntry {
+    #[serde(flatten)]
+    song: Song,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    player_name: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    position_ms: i64,
+    playback_rate: Option<f32>,
 }
 
 /// Something OpenSubsonic added that not every such server has.
@@ -660,6 +760,33 @@ fn libraries_from(response: Response) -> Vec<ServerLibrary> {
             let name = folder.name.trim();
             let name = if name.is_empty() { format!("Library {id}") } else { name.to_string() };
             ServerLibrary { id, name }
+        })
+        .collect()
+}
+
+/// Everybody but `me` in an answer that was asked for and came at these moments.
+fn listeners_from(response: Response, source_id: &str, me: &str, asked: Instant, came: Instant) -> Vec<Listener> {
+    // The server looked somewhere in between, and nobody knows when.
+    let unsure = came.saturating_duration_since(asked) / 2;
+    let entries = response.now_playing.into_iter().flat_map(|now| now.entry);
+    entries
+        .filter(|entry| !entry.username.is_empty() && !entry.username.eq_ignore_ascii_case(me))
+        .map(|entry| {
+            // "starting" is a song that is on its way there, and does not move yet.
+            let paused = entry.state != "playing";
+            let speed = entry.playback_rate.filter(|rate| (0.1..=10.).contains(rate)).unwrap_or(1.);
+            let at = Duration::from_millis(entry.position_ms.max(0) as u64);
+            Listener {
+                source_id: source_id.to_string(),
+                user: entry.username,
+                player: entry.player_name,
+                track: entry.song.into_track(source_id),
+                paused,
+                at: if paused { at } else { at + unsure.mul_f32(speed) },
+                speed,
+                seen: came,
+                unsure,
+            }
         })
         .collect()
 }
@@ -1124,15 +1251,14 @@ mod tests {
     fn tells_the_server_what_is_playing_and_what_was_played() {
         let server = StandIn::start(StandIn::json(r#"{"subsonic-response":{"status":"ok"}}"#));
         let client = client_of(&server.base);
-        client.report("s 1", PlayReport::Started { at: 0 }).unwrap();
-        client.report("s 1", PlayReport::Paused { at: 61, paused: true }).unwrap();
-        client.report("s 1", PlayReport::Paused { at: 61, paused: false }).unwrap();
-        client.report("s 1", PlayReport::Still { at: 90, paused: false }).unwrap();
-        client.report("s 1", PlayReport::Played { started: 1_766_900_000_000 }).unwrap();
-        client.report("s 1", PlayReport::Stopped { at: 200 }).unwrap();
+        for what in everything() {
+            client.report("s 1", what, 1.).unwrap();
+        }
+        let mut asked = server.asked_for();
+        // Asked once what it can do, which is nothing beyond the old calls.
+        assert!(asked.remove(0).starts_with("GET /rest/getOpenSubsonicExtensions.view?"));
         // Only what such a server has a place for: the song is on, it is on
         // again after a pause, and it counts as played.
-        let asked = server.asked_for();
         assert_eq!(asked.len(), 3, "{asked:?}");
         assert!(asked.iter().all(|line| line.starts_with("GET /rest/scrobble.view?u=me&")), "{asked:?}");
         assert!(asked[0].contains("&id=s%201&submission=false&position=0 "), "{}", asked[0]);
@@ -1140,12 +1266,88 @@ mod tests {
         assert!(asked[2].contains("&id=s%201&time=1766900000000&submission=true "), "{}", asked[2]);
     }
 
+    /// A song from its start to its end, with all there is to say about it.
+    fn everything() -> [PlayReport; 6] {
+        let at = Duration::from_millis;
+        [
+            PlayReport::Started { at: at(0) },
+            PlayReport::Paused { at: at(61_250), paused: true },
+            PlayReport::Paused { at: at(61_250), paused: false },
+            PlayReport::Still { at: at(90_500), paused: false },
+            PlayReport::Played { started: 1_766_900_000_000 },
+            PlayReport::Stopped { at: at(200_000) },
+        ]
+    }
+
+    #[test]
+    fn a_server_that_takes_reports_is_told_all_of_it() {
+        // Every answer names what the server can do; only the question about that reads it.
+        let server = StandIn::start(StandIn::json(
+            r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[
+                {"name":"formPost","versions":[1]},{"name":"playbackReport","versions":[1]}]}}"#,
+        ));
+        let client = client_of(&server.base);
+        for what in everything() {
+            client.report("s 1", what, 1.25).unwrap();
+        }
+        let mut asked = server.asked_for();
+        assert!(asked.remove(0).starts_with("GET /rest/getOpenSubsonicExtensions.view?"));
+        // That it was played is said as before, and by nothing else: the
+        // server is not to count it by itself as well.
+        assert!(asked.remove(4).contains("/rest/scrobble.view?"));
+        let told = [("0", "playing"), ("61250", "paused"), ("61250", "playing"), ("90500", "playing"), ("200000", "stopped")];
+        assert_eq!(asked.len(), told.len(), "{asked:?}");
+        for (line, (at, state)) in asked.iter().zip(told) {
+            let said = format!("&mediaId=s%201&mediaType=song&positionMs={at}&state={state}&playbackRate=1.25&ignoreScrobble=true ");
+            assert!(line.starts_with("GET /rest/reportPlayback.view?") && line.contains(&said), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_asked_is_told_what_any_server_understands() {
+        let gone = StandIn::start("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into());
+        let client = client_of(&gone.base);
+        assert!(client.takes_reports().is_err());
+        let _ = client.report("s1", PlayReport::Started { at: Duration::ZERO }, 1.);
+        let asked = gone.asked_for();
+        // Not asked again at once.
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[1].starts_with("GET /rest/scrobble.view?"), "{}", asked[1]);
+    }
+
+    #[test]
+    fn says_who_else_listens_to_what() {
+        let json = r#"{"subsonic-response":{"status":"ok","nowPlaying":{"entry":[
+            {"id":"42","title":"Song","artist":"Art","duration":215,"coverArt":"al-7","year":2024,"username":"sam",
+             "minutesAgo":1,"playerId":1,"playerName":"symphh","state":"playing","positionMs":30000,"playbackRate":1.5},
+            {"id":"43","title":"Other","username":"noor","playerName":"web","state":"paused","positionMs":5000,"playbackRate":1},
+            {"id":"44","title":"Mine","username":"Me","playerName":"phone","state":"playing","positionMs":1,"playbackRate":1},
+            {"id":"45","title":"New","username":"alex","playerName":"web","state":"starting","positionMs":0,"playbackRate":0}
+        ]}}}"#;
+        let asked = Instant::now();
+        let came = asked + Duration::from_millis(400);
+        let all = listeners_from(parse_response(json).unwrap(), "src", "me", asked, came);
+        // Oneself is left out, on whatever else one listens with.
+        assert_eq!(all.iter().map(|l| l.user.as_str()).collect::<Vec<_>>(), ["sam", "noor", "alex"]);
+        let sam = &all[0];
+        assert_eq!((sam.track.locator.clone(), sam.track.secs), (Locator::Subsonic("42".into()), 215));
+        assert_eq!((sam.track.source_id.as_str(), sam.source_id.as_str(), sam.player.as_str()), ("src", "src", "symphh"));
+        // Half of the time it took has passed since the server looked, at their speed.
+        assert_eq!((sam.paused, sam.at, sam.speed), (false, Duration::from_millis(30_300), 1.5));
+        assert_eq!((sam.seen, sam.unsure), (came, Duration::from_millis(200)));
+        // What does not move is where it was.
+        assert_eq!((all[1].paused, all[1].at), (true, Duration::from_secs(5)));
+        assert_eq!((all[2].paused, all[2].at, all[2].speed), (true, Duration::ZERO, 1.));
+        let nobody = parse_response(r#"{"subsonic-response":{"status":"ok","nowPlaying":{}}}"#).unwrap();
+        assert!(listeners_from(nobody, "src", "me", asked, came).is_empty());
+    }
+
     #[test]
     fn a_report_the_server_refuses_is_an_error() {
         let refusal = r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"Song not found"}}}"#;
         let server = StandIn::start(StandIn::json(refusal));
-        assert!(client_of(&server.base).report("gone", PlayReport::Started { at: 0 }).is_err());
-        assert!(client_of(&server.base).report("gone", PlayReport::Played { started: 1 }).is_err());
+        assert!(client_of(&server.base).report("gone", PlayReport::Started { at: Duration::ZERO }, 1.).is_err());
+        assert!(client_of(&server.base).report("gone", PlayReport::Played { started: 1 }, 1.).is_err());
     }
 
     #[test]

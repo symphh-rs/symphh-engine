@@ -2,6 +2,7 @@
 //! the token is stored.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use serde::Deserialize;
@@ -283,8 +284,8 @@ impl Client {
     /// itself whether the song was played, so it is not told that.
     pub fn report(&self, item_id: &str, what: PlayReport, converted: bool) -> Result<()> {
         // One tick is 100 nanoseconds.
-        let ticks = |secs: u32| secs as u64 * 10_000_000;
-        let playing = |at: u32, paused: bool| {
+        let ticks = |at: Duration| (at.as_nanos() / 100) as u64;
+        let playing = |at: Duration, paused: bool| {
             serde_json::json!({
                 "ItemId": item_id, "PositionTicks": ticks(at), "IsPaused": paused,
                 // The file as it is, or a copy the server converts for
@@ -611,16 +612,20 @@ mod tests {
         assert_eq!(years, [Some(2025), None], "a year that is not a number never costs the songs");
     }
 
+    fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
     #[test]
     fn tells_the_server_how_a_song_is_playing() {
         let server = StandIn::start("HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_string());
         let client = client_of(&server.base);
-        client.report("i1", PlayReport::Started { at: 0 }, false).unwrap();
-        client.report("i1", PlayReport::Paused { at: 12, paused: true }, false).unwrap();
-        client.report("i1", PlayReport::Paused { at: 12, paused: false }, false).unwrap();
-        client.report("i1", PlayReport::Still { at: 40, paused: false }, false).unwrap();
+        client.report("i1", PlayReport::Started { at: secs(0) }, false).unwrap();
+        client.report("i1", PlayReport::Paused { at: secs(12), paused: true }, false).unwrap();
+        client.report("i1", PlayReport::Paused { at: secs(12), paused: false }, false).unwrap();
+        client.report("i1", PlayReport::Still { at: secs(40), paused: false }, false).unwrap();
         client.report("i1", PlayReport::Played { started: 1_766_900_000_000 }, false).unwrap();
-        client.report("i1", PlayReport::Stopped { at: 215 }, false).unwrap();
+        client.report("i1", PlayReport::Stopped { at: secs(215) }, false).unwrap();
         // Nothing for "played": the server works that out from where the song stopped.
         assert_eq!(
             server.asked_for(),
@@ -655,8 +660,8 @@ mod tests {
         // A song the server converts for streaming is said to be one.
         let server = StandIn::start("HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_string());
         let client = client_of(&server.base);
-        client.report("i1", PlayReport::Started { at: 0 }, true).unwrap();
-        client.report("i1", PlayReport::Still { at: 40, paused: false }, true).unwrap();
+        client.report("i1", PlayReport::Started { at: secs(0) }, true).unwrap();
+        client.report("i1", PlayReport::Still { at: secs(40), paused: false }, true).unwrap();
         let asked = server.asked();
         assert_eq!(asked.len(), 2);
         for request in &asked {
@@ -670,7 +675,7 @@ mod tests {
         let server = StandIn::start(
             "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
         );
-        let err = client_of(&server.base).report("i1", PlayReport::Started { at: 0 }, false).err().expect("an error");
+        let err = client_of(&server.base).report("i1", PlayReport::Started { at: secs(0) }, false).err().expect("an error");
         assert_eq!(err.to_string(), "Wrong username or password, or the sign-in has expired.");
     }
 
@@ -690,7 +695,7 @@ mod tests {
         crate::sources::set_device("Phone");
         sign_in(&server.base, "src-1", "me", "pw").unwrap();
         // What is asked after signing in names it too.
-        client_of(&server.base).report("i1", PlayReport::Started { at: 0 }, false).unwrap();
+        client_of(&server.base).report("i1", PlayReport::Started { at: secs(0) }, false).unwrap();
         drop(held);
         let asked = server.asked();
         for (request, device) in asked.iter().zip(["Desktop", "Phone", "Phone"]) {
