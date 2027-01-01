@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Repeat;
 use crate::library::{Locator, Track};
+use crate::words::plural;
 
 /// The server's time: so many times 100 nanoseconds since 1970.
 pub type Ticks = i64;
@@ -335,16 +336,54 @@ pub struct Offer {
     pub over: usize,
 }
 
+/// The ids of those songs that are of this server, and how many are not.
+pub fn fit<'a>(songs: impl IntoIterator<Item = &'a Track>, source_id: &str) -> (Vec<String>, usize) {
+    let (mut ids, mut strange) = (Vec::new(), 0);
+    for song in songs {
+        match id_on(song, source_id) {
+            Some(id) => ids.push(id),
+            None => strange += 1,
+        }
+    }
+    (ids, strange)
+}
+
+fn id_on(song: &Track, source_id: &str) -> Option<String> {
+    match &song.locator {
+        Locator::Jellyfin(id) if song.source_id == source_id => Some(id.clone()),
+        _ => None,
+    }
+}
+
+/// What to say of `left` songs of `all` that cannot be played in a group, as
+/// they are from elsewhere.
+pub fn strange(left: usize, all: usize) -> Option<String> {
+    match left {
+        0 => None,
+        _ if left == all => Some("Only songs from this Jellyfin can be played in a group.".into()),
+        _ => Some(format!("{}.", from_elsewhere(left))),
+    }
+}
+
+fn from_elsewhere(songs: usize) -> String {
+    match songs {
+        1 => "1 song from another source was left out".into(),
+        many => format!("{} from other sources were left out", plural(many, "song")),
+    }
+}
+
+/// What to say of songs there is no room for.
+pub fn no_room(songs: usize) -> String {
+    format!("The group's queue is full. {} {} left out.", plural(songs, "song"), if songs == 1 { "was" } else { "were" })
+}
+
 impl Offer {
     /// What of this queue a group on this server can be started with, for a
     /// song that is `place` in. What is before the playing song goes along, as
     /// far as there is room.
     pub fn of(queue: &[Track], at: usize, place: Duration, source_id: &str) -> Self {
-        let id = |track: &Track| match &track.locator {
-            Locator::Jellyfin(id) if track.source_id == source_id => Some(id.clone()),
-            _ => None,
-        };
-        let fit: Vec<(usize, String)> = queue.iter().enumerate().filter_map(|(n, track)| Some((n, id(track)?))).collect();
+        let of_it = |(n, track)| Some((n, id_on(track, source_id)?));
+        let fit: Vec<(usize, String)> = queue.iter().enumerate().filter_map(of_it).collect();
         let strange = queue.len() - fit.len();
         let begin = fit.iter().position(|(n, _)| *n >= at).unwrap_or(0);
         let place = if fit.get(begin).is_some_and(|(n, _)| *n == at) { place } else { Duration::ZERO };
@@ -356,11 +395,7 @@ impl Offer {
 
     /// What to say of the songs that did not come along.
     pub fn left_out(&self) -> Option<String> {
-        let strange = match self.strange {
-            0 => None,
-            1 => Some("1 song from another source was left out".to_string()),
-            many => Some(format!("{many} songs from other sources were left out")),
-        };
+        let strange = (self.strange > 0).then(|| from_elsewhere(self.strange));
         match (strange, self.over) {
             (None, 0) => None,
             (Some(strange), 0) => Some(format!("{strange}.")),
@@ -595,6 +630,12 @@ impl Together {
     /// The group, once one is in it.
     pub fn group(&self) -> Option<&Group> {
         self.group.as_ref()
+    }
+
+    /// Whether one is in a group and knows what it has in its queue.
+    pub fn is_settled(&self) -> bool {
+        let nothing_on = self.group.as_ref().is_some_and(|group| group.state == State::Idle);
+        self.group.is_some() && self.shares.is_none() && (self.told_queue || nothing_on)
     }
 
     /// The names of the others in it.
@@ -2197,6 +2238,40 @@ mod tests {
         let queue = [song("src", "a"), song("else", "y")];
         assert_eq!(Offer::of(&queue, 1, s(30.), "src").at, 0);
         assert!(Offer::of(&[song("else", "y")], 0, s(1.), "src").songs.is_empty());
+    }
+
+    #[test]
+    fn songs_from_elsewhere_are_not_added_and_that_is_said() {
+        let (here, else_) = (song("src", "a"), song("else", "x"));
+        assert_eq!(fit([&here, &else_, &here], "src"), (vec!["a".to_string(), "a".into()], 1));
+        assert_eq!(strange(0, 3), None);
+        assert_eq!(strange(1, 3).unwrap(), "1 song from another source was left out.");
+        assert_eq!(strange(2, 3).unwrap(), "2 songs from other sources were left out.");
+        assert_eq!(strange(1, 1).unwrap(), "Only songs from this Jellyfin can be played in a group.");
+        assert_eq!(no_room(1), "The group's queue is full. 1 song was left out.");
+        assert_eq!(no_room(1200), "The group's queue is full. 1,200 songs were left out.");
+    }
+
+    #[test]
+    fn one_is_settled_in_a_group_once_its_queue_is_known() {
+        let mut trial = Trial::new(Way::Join("g".into()));
+        trial.hear(0., News::Connected);
+        trial.hear(0., News::Joined(group(State::Paused, &["sam"])));
+        assert!(!trial.it.is_settled());
+        trial.hear(0., News::Queue(queue(Reason::New, -9., &["a1"], 0)));
+        assert!(trial.it.is_settled());
+        // The server sends none to a group that has nothing on.
+        let mut trial = Trial::new(Way::Join("g".into()));
+        trial.hear(0., News::Joined(group(State::Idle, &["sam"])));
+        assert!(trial.it.is_settled());
+        // One's own is on its way to a new group.
+        let offer = Offer { songs: vec!["a".into()], at: 0, place: Duration::ZERO, strange: 0, over: 0 };
+        let mut trial = Trial::new(Way::Start { name: "g".into(), offer });
+        trial.hear(0., News::Joined(group(State::Idle, &["me"])));
+        assert!(!trial.it.is_settled());
+        assert!(trial.run(0., 6.).is_empty());
+        assert!(trial.it.is_settled(), "it was refused");
+        assert_eq!(trial.it.notices(), [Notice::NotShared]);
     }
 
     #[test]
