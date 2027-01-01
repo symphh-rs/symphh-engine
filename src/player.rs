@@ -1162,6 +1162,8 @@ pub struct Player {
     /// The speed that is asked for, and whether songs keep their pitch at it.
     speed: Cell<f32>,
     keep_pitch: Cell<bool>,
+    /// The volume that is asked for. A paused deck is given it as it goes on.
+    volume: Cell<f32>,
     output: RefCell<Output>,
     /// The rate and channels songs are made ready in: those of the first
     /// output. They stay when another is opened, as a deck's songs must all be
@@ -1268,6 +1270,7 @@ impl Player {
             tempos: RefCell::default(),
             speed: Cell::new(1.),
             keep_pitch: Cell::new(true),
+            volume: Cell::new(1.),
             layout: (output.rate, output.channels),
             output: RefCell::new(output),
             moved: Arc::default(),
@@ -1333,7 +1336,7 @@ impl Player {
         let deck = self.deck();
         deck.clear();
         // Nothing of how the last song here was left is heard in this one.
-        deck.volume.put(deck.volume.target());
+        deck.volume.put(self.volume.get());
         deck.dip.put(1.);
         if blend {
             deck.fade.put(0.);
@@ -1468,6 +1471,9 @@ impl Player {
     pub fn resume(&self) {
         // Only the current deck (and a deck still fading out) has anything to resume.
         for deck in &self.decks {
+            if deck.player.is_paused() {
+                deck.volume.put(self.volume.get());
+            }
             deck.player.play();
         }
     }
@@ -1536,14 +1542,16 @@ impl Player {
     /// 0.0..=1.0
     pub fn set_volume(&self, volume: f32) {
         let volume = volume.clamp(0., 1.);
+        self.volume.set(volume);
         for Deck { player, volume: now, .. } in &self.decks {
-            if player.empty() || player.is_paused() {
-                // Not to be heard going there when the music goes on.
+            if player.empty() {
                 now.put(volume);
-            } else {
+            } else if !player.is_paused() {
                 // So fast that it is there in this time, however far it is.
                 now.set(volume, VOLUME_GLIDE / (volume - now.level()).abs().max(0.001));
             }
+            // A paused one sounds on for a few milliseconds, and is not to be
+            // heard getting louder in them.
         }
     }
 
@@ -2361,6 +2369,25 @@ mod tests {
         player.resume();
         let rest: Vec<f32> = heard.take(4_800).collect();
         assert!(rest.contains(&0.005) && rest.iter().all(|x| *x <= 0.005), "{rest:?}");
+    }
+
+    /// As after the music was faded out for sleep: paused at no volume, and the
+    /// volume put back up at once. rodio sets in with a pause within 5 ms.
+    #[test]
+    fn a_volume_set_in_a_pause_is_not_heard_before_the_music_goes_on() {
+        for read in [0, 50, 100, 150, 200] {
+            let (player, mut heard) = playing_into_the_mixer(48_000);
+            player.play(audio(48_000, 2, vec![0.5; 48_000 * 2]), 0., 0.);
+            player.set_volume(0.);
+            heard.by_ref().take((4_800 + read) * 2).for_each(drop);
+            player.pause();
+            player.set_volume(1.);
+            assert!(heard.by_ref().take(4_800).all(|x| x == 0.), "after {read} frames");
+            // And then it is there at once.
+            player.resume();
+            let (silent, first) = from_its_first_sound(heard.take(9_600), 2_400);
+            assert!(silent <= 480 && first.len() == 4_800 && first.iter().all(|x| *x == 0.5), "{silent}, {:?}", first.get(..4));
+        }
     }
 
     #[test]
