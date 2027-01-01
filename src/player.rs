@@ -4,7 +4,7 @@
 //! arriving, see `ahead`) → `Dsp` (levelling, equaliser, bass and treble) →
 //! `Resample` (to the output's rate) → `Fit` (to the output's channels; stereo
 //! width, mono, crossfeed, balance) → `Stretch` (another speed at the same
-//! pitch) → `Limit` (nothing over full volume) → `Leap` (a soft jump within
+//! pitch, another key) → `Limit` (nothing over full volume) → `Leap` (a soft jump within
 //! the song) → `Faded` (the deck's fade, and its dip) → `Tap` (copy for the
 //! visualiser) → `Faded` (the volume) → `Late` (silence while the song before
 //! goes down) → one of the decks → the output device.
@@ -37,7 +37,7 @@ use crate::equaliser::{Band, Biquad, MOST, MOST_FILTERS};
 use crate::limiter::{Held, Limit};
 use crate::resample::{LONGEST_SPAN, Layout, Resample, Resampling};
 use crate::sources::{Arriving, Codec, sniff};
-use crate::stretch::{FASTEST, SLOWEST, Stretch, Tempo, can_keep};
+use crate::stretch::{FASTEST, SLOWEST, Stretch, Tempo, can_keep, tidy_key};
 
 /// Centre frequencies of the equaliser's ten bands, an octave apart.
 pub const EQ_BANDS: [f32; 10] = [31., 62., 125., 250., 500., 1000., 2000., 4000., 8000., 16000.];
@@ -1049,8 +1049,9 @@ pub struct Snapshot {
     /// The most the sounding song's limiter has held back within the last
     /// second, in decibels; 0.0 while paused.
     pub held_db: f32,
-    /// Whether songs can keep their pitch at another speed. That depends on
-    /// the output they are made for, which is the one the player began with.
+    /// Whether songs can keep their pitch at another speed, and be played in
+    /// another key. That depends on the output they are made for, which is the
+    /// one the player began with.
     pub can_keep_pitch: bool,
     pub output: Output,
 }
@@ -1429,6 +1430,8 @@ pub struct Player {
     /// The speed that is asked for, and whether songs keep their pitch at it.
     speed: Cell<f32>,
     keep_pitch: Cell<bool>,
+    /// How many semitones songs are moved from their own key.
+    key: Cell<f32>,
     /// The volume that is asked for. A paused deck is given it as it goes on.
     volume: Cell<f32>,
     output: RefCell<Output>,
@@ -1553,6 +1556,7 @@ impl Player {
             cuts: Cell::new((0., 0.)),
             speed: Cell::new(1.),
             keep_pitch: Cell::new(true),
+            key: Cell::new(0.),
             volume: Cell::new(1.),
             layout: (output.rate, output.channels),
             output: RefCell::new(output),
@@ -1577,7 +1581,7 @@ impl Player {
         self.waits.borrow_mut().extend(audio.wait.clone().map(|wait| (self.started.get(), wait)));
         let processed = Dsp::new(audio.sound, self.shared.clone(), gain);
         let (rate, channels) = self.layout;
-        let tempo = Arc::new(Tempo::new(rate, channels, self.speeds().0));
+        let tempo = Arc::new(Tempo::new(rate, channels, self.speeds().0, self.key.get()));
         let mut tempos = self.tempos.borrow_mut();
         tempos.retain(|(_, tempo)| Arc::strong_count(tempo) > 1);
         tempos.push((self.started.get(), tempo.clone()));
@@ -1989,13 +1993,29 @@ impl Player {
     pub fn set_speed(&self, speed: f32, keep_pitch: bool) {
         self.speed.set(speed.clamp(SLOWEST, FASTEST));
         self.keep_pitch.set(keep_pitch);
-        let (stretched, turned) = self.speeds();
+        self.stretch();
+        for deck in &self.decks {
+            deck.player.set_speed(self.speeds().1);
+        }
+    }
+
+    /// Move all songs so many semitones from their own key, for singing and
+    /// playing along: -6.0 to 6.0 in halves, 0.0 being none. Their tempo
+    /// stays, and in any other key than their own they are 3 dB quieter, as at
+    /// another speed. Without `keep_pitch` the key comes on top of what the
+    /// speed does to the pitch. With it, a song at a very high or low speed is
+    /// not moved as far, see `stretch::key_at`. Nothing happens where the output's sound
+    /// cannot be stretched, see `Snapshot::can_keep_pitch`.
+    pub fn set_key(&self, semitones: f32) {
+        self.key.set(tidy_key(semitones));
+        self.stretch();
+    }
+
+    /// Have the songs stretched to the speed and the key that are set.
+    fn stretch(&self) {
         // A song that has ended is only kept for its place.
         for (_, tempo) in self.tempos.borrow().iter().filter(|(_, tempo)| Arc::strong_count(tempo) > 1) {
-            tempo.set_speed(stretched);
-        }
-        for deck in &self.decks {
-            deck.player.set_speed(turned);
+            tempo.set(self.speeds().0, self.key.get());
         }
     }
 
@@ -3491,6 +3511,57 @@ mod tests {
             assert_at(&player, at, 0.06);
             let level = tone_level(&sound, 48_000, hz);
             assert!(level > if keep { 0.28 } else { 0.4 }, "keep {keep}: {level} at {hz} Hz");
+        }
+    }
+
+    #[test]
+    fn the_key_is_moved_at_the_same_tempo() {
+        // 440 Hz by six semitones are 622 Hz, and at twice the speed of a tape 1244.
+        for (speed, keep, hz) in [(1., true, 622.25), (1., false, 622.25), (1.5, true, 622.25), (2., false, 1244.5)] {
+            let (player, mut heard) = a_tone_playing(speed, keep);
+            player.set_key(6.);
+            next_secs(&mut heard, 0.6);
+            let sound = next_secs(&mut heard, 0.4);
+            assert_at(&player, speed, 0.05);
+            let (there, before) = (tone_level(&sound, 48_000, hz), tone_level(&sound, 48_000, 440.));
+            assert!((there - 0.354).abs() < 0.03 && before < 0.01, "{speed} times, keep {keep}: {there} at {hz} Hz, {before} at 440");
+        }
+    }
+
+    #[test]
+    fn songs_in_their_own_key_pass_as_they_are() {
+        let heard = |set: &[f32]| {
+            let (player, mut heard) = a_tone_playing(1., true);
+            set.iter().for_each(|key| player.set_key(*key));
+            next_secs(&mut heard, 1.)
+        };
+        let untouched = heard(&[]);
+        assert!(heard(&[0.]) == untouched && heard(&[f32::NAN]) == untouched && heard(&[3., 0.]) == untouched);
+        assert!(heard(&[3.]) != untouched);
+    }
+
+    /// Two songs that are one tone in truth, in another key from their first
+    /// sound to their last.
+    #[test]
+    fn songs_join_without_a_gap_in_another_key() {
+        for key in [-3., 0.5, 6.] {
+            let system = System::default();
+            let player = system.player();
+            player.set_key(key);
+            player.play(hum(440., 1), 0., 0.);
+            player.queue(hum(440., 1), 0.);
+            let sound: Vec<f32> = system.hear(96_000).into_iter().step_by(2).collect();
+            assert!(player.loaded() <= 1);
+            let hz = 440. * 2f32.powf(key / 12.);
+            // At the beginning, where the one goes over into the other, and at the end.
+            for from in [0, 46_000, 48_000, 94_000] {
+                let part = &sound[from..from + 2_000];
+                let (there, before) = (tone_level(part, 48_000, hz), tone_level(part, 48_000, 440.));
+                assert!(there > 0.1 && (there > 1.5 * before || key == 0.5), "{key} from {from}: {there} at {hz} Hz, {before} at 440");
+            }
+            // Only for an instant is it quiet there.
+            let quiet = sound[1_000..94_600].chunks(48).filter(|part| part.iter().all(|x| x.abs() < 0.07)).count();
+            assert!(quiet <= 6, "{key}: quiet for {quiet} ms");
         }
     }
 

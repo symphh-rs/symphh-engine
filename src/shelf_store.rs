@@ -13,6 +13,7 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::library::{SourceArtist, Track, TrackKey};
+use crate::sources::is_abandoned;
 use crate::sources::subsonic::PlaylistInfo;
 
 /// A source as it was last read.
@@ -81,6 +82,19 @@ fn broken(path: &Path) -> PathBuf {
     path.with_extension("json.broken")
 }
 
+/// Remove the files of this source that were never finished, as when the app
+/// was ended meanwhile. Without `all`, only those that are not being written.
+fn remove_halves(path: &Path, all: bool) {
+    let (Some(dir), Some(id)) = (path.parent(), path.file_stem().and_then(|id| id.to_str())) else { return };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let rest = name.to_str().and_then(|name| name.strip_prefix(id)?.strip_prefix('.'));
+        if rest.is_some_and(|rest| rest.ends_with(".tmp")) && (all || entry.metadata().is_ok_and(|meta| is_abandoned(&meta))) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// To be asked for along with what is to be saved, before that goes off to be
 /// written somewhere else. So one that is written late does not take the place
 /// of a newer one, nor bring back the file of a source that is gone.
@@ -98,6 +112,7 @@ pub fn save(turn: &Turn, shelf: &Shelf) -> Result<bool> {
     if let Some(dir) = turn.path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
+    remove_halves(&turn.path, false);
     crate::sources::write_atomically_if(&turn.path, &text, || turn.take())
         .with_context(|| format!("writing {}", turn.path.display()))
 }
@@ -132,6 +147,7 @@ pub fn load(dir: &Path, source_id: &str) -> Option<Shelf> {
 pub fn forget(dir: &Path, source_id: &str) {
     let turn = turn(dir, source_id);
     let _done = turn.take();
+    remove_halves(&turn.path, true);
     for path in [broken(&turn.path), turn.path.clone()] {
         match std::fs::remove_file(&path) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => log::warn!("removing {}: {err}", path.display()),
@@ -144,6 +160,7 @@ pub fn forget(dir: &Path, source_id: &str) {
 mod tests {
     use super::*;
     use crate::library::Locator;
+    use std::time::{Duration, SystemTime};
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("symphh-shelf-{name}-{}", std::process::id()));
@@ -256,6 +273,32 @@ mod tests {
         assert_eq!(load(&dir, "src-1").unwrap().tracks.len(), 2);
         forget(&dir, "src-1");
         assert!(!dir.join("src-1.json.broken").exists() && !path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Phones end apps in the middle of things, and a large library is some megabytes.
+    #[test]
+    fn what_was_never_finished_does_not_stay() {
+        let dir = folder("halves");
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, hours: u64| {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+        };
+        let left = || {
+            let mut names: Vec<String> =
+                std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        // The last is the phone app's own, from before.
+        for (name, hours) in [("src-1.77-0.tmp", 2), ("src-1.78-3.tmp", 0), ("src-12.77-1.tmp", 2), ("src-1.json.tmp", 2)] {
+            put(name, hours);
+        }
+        assert!(save(&turn(&dir, "src-1"), &shelf(1)).unwrap());
+        assert_eq!(left(), ["src-1.78-3.tmp", "src-1.json", "src-12.77-1.tmp"], "one may be being written");
+        forget(&dir, "src-1");
+        assert_eq!(left(), ["src-12.77-1.tmp"], "nothing of it, and all of the other");
         let _ = std::fs::remove_dir_all(dir);
     }
 

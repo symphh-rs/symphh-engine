@@ -269,6 +269,9 @@ pub struct Playback {
     pub speed: f32,
     /// Keep the pitch at any speed. Off, it moves with the speed.
     pub keep_pitch: bool,
+    /// How many semitones songs are moved from their own key, in halves; 0 is
+    /// none.
+    pub semitones: f32,
     /// Fade briefly when pausing and resuming instead of cutting.
     pub fade_on_pause: bool,
     pub repeat: Repeat,
@@ -289,6 +292,7 @@ impl Default for Playback {
             gapless: true,
             speed: 1.,
             keep_pitch: true,
+            semitones: 0.,
             fade_on_pause: true,
             repeat: Repeat::Off,
             seek_step: 5,
@@ -328,6 +332,7 @@ impl Playback {
         self.effects = self.effects.tidied();
         self.levelling_preamp = Self::level(self.levelling_preamp);
         self.unlevelled_gain = Self::level(self.unlevelled_gain);
+        self.semitones = crate::stretch::tidy_key(self.semitones);
         self
     }
 
@@ -1755,6 +1760,21 @@ mod tests {
         assert_eq!(playback.effects.surround, crate::channels::Surround::default());
         assert_eq!((playback.effects.width, playback.effects.bass, playback.effects.treble), (1., 0., 0.));
         assert!(playback.keep_pitch && !playback.album_in_order_only);
+        assert_eq!(playback.semitones, 0.);
+    }
+
+    #[test]
+    fn the_key_is_saved_and_brought_into_range() {
+        let playback = Playback { semitones: -2.5, ..Playback::default() };
+        let text = serde_json::to_string(&Settings { playback: playback.clone(), ..Settings::default() }).unwrap();
+        assert!(text.contains(r#""semitones":-2.5"#), "{text}");
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap().playback.tidied(), playback);
+        assert_eq!(playback.reset(None).0.semitones, 0.);
+        for (set, read) in [("40", 6.), ("-40", -6.), ("1.3", 1.5), ("1e999", 0.)] {
+            let text = format!(r#"{{"playback":{{"semitones":{set}}}}}"#);
+            assert_eq!(settings_from(&text).0.playback.tidied().semitones, read, "{set}");
+        }
+        assert_eq!(Playback { semitones: f32::NAN, ..Playback::default() }.tidied().semitones, 0.);
     }
 
     #[test]
