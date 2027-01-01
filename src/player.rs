@@ -211,7 +211,6 @@ impl Fade {
 
     /// Be there at once. For a deck that is silent: in a song it would click.
     fn put(&self, level: f32) {
-        // Should the audio thread be moving the level just now, it goes the rest of the way.
         self.set(level, 0.);
         self.level.store(level.to_bits(), Ordering::Relaxed);
     }
@@ -224,9 +223,10 @@ impl Fade {
             return level;
         }
         let step = 1. / (self.seconds() * rate as f32);
-        let level = if level < target { (level + step).min(target) } else { (level - step).max(target) };
-        self.level.store(level.to_bits(), Ordering::Relaxed);
-        level
+        let next = if level < target { (level + step).min(target) } else { (level - step).max(target) };
+        // What was `put` there in the meantime stays.
+        let _ = self.level.compare_exchange(level.to_bits(), next.to_bits(), Ordering::Relaxed, Ordering::Relaxed);
+        next
     }
 }
 
@@ -1451,10 +1451,11 @@ impl Player {
     }
 
     /// Glide the level of all that sounds to `target` (0.0..=1.0) over `seconds`.
-    /// A crossfade goes on underneath.
+    /// A crossfade goes on underneath. In no seconds it is there at once, as
+    /// for a song that is put on only to be paused.
     pub fn fade_to(&self, target: f32, seconds: f32) {
-        for deck in &self.decks {
-            deck.dip.set(target, seconds);
+        for Deck { dip, .. } in &self.decks {
+            if seconds > 0. { dip.set(target, seconds) } else { dip.put(target) }
         }
     }
 
@@ -3503,6 +3504,45 @@ mod tests {
         assert!(out.iter().zip(&out[2..]).all(|(a, b)| (a - b).abs() < 0.001), "nothing jumps");
         assert!(out.ends_with(&[0., 0.5]) && busy(&player) == 1);
         assert!(shares.contains(&1.) && shares.iter().any(|share| (0.5..0.6).contains(share)));
+    }
+
+    /// As when an app puts the paused song on again to take out the one behind
+    /// it: turned down, started, dipped and paused before the volume is back.
+    #[test]
+    fn a_song_put_on_to_be_paused_is_not_heard() {
+        let system = System::default();
+        let player = system.player();
+        player.play(level(0.5, 0.5, 2), 0., 0.);
+        system.hear(4_800);
+        player.pause();
+        system.hear(4_800);
+        for _ in 0..20 {
+            let done = AtomicBool::new(false);
+            let heard = std::thread::scope(|scope| {
+                let heard = scope.spawn(|| {
+                    let mut heard = Vec::new();
+                    while !done.load(Ordering::Relaxed) {
+                        heard.extend(system.hear(480));
+                    }
+                    heard
+                });
+                let song = level(0.5, 0.5, 2);
+                player.set_volume(0.);
+                player.play(song, 0., 0.);
+                player.fade_to(0., 0.);
+                player.seek(Duration::from_secs(1)).unwrap();
+                player.pause();
+                player.set_volume(1.);
+                done.store(true, Ordering::Relaxed);
+                heard.join().unwrap()
+            });
+            let loudest = heard.into_iter().chain(system.hear(4_800)).fold(0f32, |most, x| most.max(x));
+            assert_eq!(loudest, 0.);
+        }
+        player.resume();
+        player.fade_to(1., 0.01);
+        assert!(system.hear(4_800).ends_with(&[0.5, 0.5]));
+        assert_at(&player, 1.1, 0.01);
     }
 
     /// Skipped while it was fading for a pause, a song does not come back
