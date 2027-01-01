@@ -86,6 +86,18 @@ pub struct Listener {
     pub unsure: Duration,
 }
 
+impl Listener {
+    /// How far into the song they are by now.
+    pub fn place(&self, now: Instant) -> Duration {
+        let since = if self.paused { Duration::ZERO } else { now.saturating_duration_since(self.seen) };
+        let place = self.at + since.mul_f32(self.speed);
+        match self.track.secs {
+            0 => place,
+            secs => place.min(Duration::from_secs(secs as u64)),
+        }
+    }
+}
+
 /// Asks one server who listens to what on it. Kept from one question to the
 /// next, so that the connection is as well.
 pub struct Watch {

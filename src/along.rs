@@ -23,6 +23,8 @@ const NEAR_THE_END: Duration = Duration::from_secs(3);
 /// Without a sign of them for this long, they have stopped. Between two songs
 /// there is none either, for as long as the next takes to arrive.
 const GONE: Duration = Duration::from_secs(15);
+/// And on the player they were on for this long, they may be on another.
+const ELSEWHERE: Duration = Duration::from_secs(5);
 /// How often a song that will not play here is tried, and how long apart.
 const TRIES: u8 = 3;
 const TRY_AGAIN: Duration = Duration::from_secs(5);
@@ -65,6 +67,8 @@ pub enum Step {
 /// Somebody who is listened along with.
 pub struct Along {
     theirs: Listener,
+    /// Since when they are listened along with.
+    since: Instant,
     /// Paused here, by hand. They play on, and are caught up with later.
     paused_here: bool,
     /// When the song was last put on or moved, and how long it then settles.
@@ -78,8 +82,10 @@ pub struct Along {
 }
 
 impl Along {
-    pub fn with(theirs: Listener) -> Self {
-        Self { theirs, paused_here: false, moved: None, unjudged: true, apart: 0, tried: None }
+    /// Listen along with them from `now` on. What is known of them may be
+    /// some time old by then.
+    pub fn with(theirs: Listener, now: Instant) -> Self {
+        Self { theirs, since: now, paused_here: false, moved: None, unjudged: true, apart: 0, tried: None }
     }
 
     /// What they play, as it was last heard.
@@ -102,11 +108,17 @@ impl Along {
     }
 
     /// Take in who listens to what now. Somebody with two players is followed
-    /// to the one that plays; while both do, the one they were on stays.
+    /// to the one that plays; while both do, the one they were on stays. That
+    /// one is not in the list between two songs, which is no reason to change.
     pub fn hear(&mut self, listeners: &[Listener]) {
+        let them = |other: &&Listener| other.source_id == self.theirs.source_id && other.user == self.theirs.user;
+        let same = |other: &&Listener| other.player == self.theirs.player;
+        let still_there = listeners.iter().filter(them).any(|other| same(&other));
+        let gone = |now: Instant| now.saturating_duration_since(self.theirs.seen) > ELSEWHERE;
         let found = listeners
             .iter()
-            .filter(|other| other.source_id == self.theirs.source_id && other.user == self.theirs.user)
+            .filter(them)
+            .filter(|other| same(other) || (!other.paused && (still_there || gone(other.seen))))
             .max_by_key(|other| (!other.paused, other.player == self.theirs.player));
         let Some(found) = found else { return };
         // They jumped: what the sound here did last has nothing to do with it.
@@ -120,13 +132,7 @@ impl Along {
 
     /// How far into their song they are by now.
     pub fn place(&self, now: Instant) -> Duration {
-        let theirs = &self.theirs;
-        let since = if theirs.paused { Duration::ZERO } else { now.saturating_duration_since(theirs.seen) };
-        let place = theirs.at + since.mul_f32(theirs.speed);
-        match theirs.track.secs {
-            0 => place,
-            secs => place.min(Duration::from_secs(secs as u64)),
-        }
+        self.theirs.place(now)
     }
 
     fn near_the_end(&self, place: Duration) -> bool {
@@ -137,7 +143,7 @@ impl Along {
     /// What to do now. Each step is to be carried out: it is not said again
     /// unless it turns out not to have helped.
     pub fn step(&mut self, here: &Here, now: Instant) -> Step {
-        if now.saturating_duration_since(self.theirs.seen) > GONE {
+        if now.saturating_duration_since(self.theirs.seen.max(self.since)) > GONE {
             return Step::Leave;
         }
         let sounds = matches!(here.sound, Sound::Playing | Sound::Coming);
@@ -248,7 +254,7 @@ mod tests {
     #[test]
     fn their_song_is_put_on_and_then_left_alone() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 30., start));
+        let mut along = Along::with(sam("a", 30., start), start);
         let nothing = Here { song: None, at: Duration::ZERO, sound: Sound::Nothing };
         assert_eq!(along.step(&nothing, start), Step::Start);
         // While it is on its way they go on, and it starts where they are by then.
@@ -260,7 +266,7 @@ mod tests {
     #[test]
     fn their_next_song_follows() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 30., start));
+        let mut along = Along::with(sam("a", 30., start), start);
         along.hear(&[sam("b", 0.2, start + at(1.))]);
         assert_eq!(along.step(&here("a", 31., Sound::Playing), start + at(1.)), Step::Start);
     }
@@ -268,7 +274,7 @@ mod tests {
     #[test]
     fn they_pause_and_go_on() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 30., start));
+        let mut along = Along::with(sam("a", 30., start), start);
         along.hear(&[Listener { paused: true, ..sam("a", 31., start + at(1.)) }]);
         let now = start + at(1.1);
         assert_eq!(along.step(&here("a", 31.1, Sound::Playing), now), Step::Pause);
@@ -282,7 +288,7 @@ mod tests {
     #[test]
     fn a_song_they_have_paused_is_shown_and_starts_when_they_go_on() {
         let start = Instant::now();
-        let mut along = Along::with(Listener { paused: true, ..sam("a", 30., start) });
+        let mut along = Along::with(Listener { paused: true, ..sam("a", 30., start) }, start);
         assert_eq!(along.step(&here("mine", 5., Sound::Playing), start), Step::Show);
         assert_eq!(along.step(&here("a", 30., Sound::Nothing), start), Step::Keep);
         along.hear(&[sam("a", 30., start + at(4.))]);
@@ -292,7 +298,7 @@ mod tests {
     #[test]
     fn a_pause_here_lasts_whatever_they_do() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 30., start));
+        let mut along = Along::with(sam("a", 30., start), start);
         along.pause_here(true);
         assert_eq!(along.step(&here("a", 30., Sound::Playing), start), Step::Pause);
         // Also one that came before the song did.
@@ -309,7 +315,7 @@ mod tests {
     #[test]
     fn they_go_to_another_place_in_the_song() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 30., start));
+        let mut along = Along::with(sam("a", 30., start), start);
         assert_eq!(along.step(&here("a", 30., Sound::Playing), start), Step::Keep);
         along.hear(&[sam("a", 120., start + at(1.))]);
         assert_eq!(along.step(&here("a", 31., Sound::Playing), start + at(1.)), Step::Seek(at(120.)));
@@ -324,7 +330,7 @@ mod tests {
     #[test]
     fn several_jumps_in_a_row_are_followed_at_once() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 30., start));
+        let mut along = Along::with(sam("a", 30., start), start);
         along.hear(&[sam("a", 36., start + at(1.))]);
         assert_eq!(along.step(&here("a", 31., Sound::Playing), start + at(1.)), Step::Seek(at(36.)));
         // They have moved on again. The sound here is still settling, but it
@@ -338,7 +344,7 @@ mod tests {
     #[test]
     fn a_small_distance_is_closed_once_it_is_seen_twice() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 30., start));
+        let mut along = Along::with(sam("a", 30., start), start);
         let behind = |secs: f32| here("a", 30. + secs - 0.9, Sound::Playing);
         assert_eq!(along.step(&behind(0.), start), Step::Keep);
         // Looking again at the same answer says nothing new.
@@ -355,7 +361,7 @@ mod tests {
     #[test]
     fn a_slow_answer_does_not_move_the_song() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 30., start));
+        let mut along = Along::with(sam("a", 30., start), start);
         // Two seconds either way is all that is known, so 2.3 apart is nothing to go by.
         for second in 1..6 {
             let seen = start + at(second as f32);
@@ -367,7 +373,7 @@ mod tests {
     #[test]
     fn a_song_that_ran_out_is_not_put_on_again_for_its_last_moments() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 198., start));
+        let mut along = Along::with(sam("a", 198., start), start);
         assert_eq!(along.step(&here("a", 0., Sound::Nothing), start), Step::Keep);
         assert_eq!(along.step(&here("a", 0., Sound::Nothing), start + at(5.)), Step::Keep);
         // They have put the same song on again.
@@ -378,7 +384,7 @@ mod tests {
     #[test]
     fn a_song_on_repeat_is_put_on_every_time() {
         let mut now = Instant::now();
-        let mut along = Along::with(sam("a", 0., now));
+        let mut along = Along::with(sam("a", 0., now), now);
         for _ in 0..6 {
             along.hear(&[sam("a", 0., now)]);
             assert_eq!(along.step(&here("a", 0., Sound::Nothing), now), Step::Start);
@@ -390,7 +396,7 @@ mod tests {
     #[test]
     fn a_song_that_will_not_play_here_is_given_up() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 0., start));
+        let mut along = Along::with(sam("a", 0., start), start);
         let mut starts = 0;
         for tenth in 0..600 {
             let now = start + at(tenth as f32 / 10.);
@@ -406,7 +412,7 @@ mod tests {
     #[test]
     fn a_pause_before_the_song_sounds_is_no_failed_try() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 0., start));
+        let mut along = Along::with(sam("a", 0., start), start);
         for second in 0..5 {
             let now = start + at(second as f32);
             along.hear(&[sam("a", second as f32, now)]);
@@ -427,7 +433,7 @@ mod tests {
     #[test]
     fn they_have_stopped_once_there_was_no_sign_of_them_for_a_while() {
         let start = Instant::now();
-        let mut along = Along::with(sam("a", 30., start));
+        let mut along = Along::with(sam("a", 30., start), start);
         // Between two songs they are not in the list.
         along.hear(&[]);
         assert_eq!(along.step(&here("a", 44., Sound::Playing), start + at(14.)), Step::Keep);
@@ -438,7 +444,7 @@ mod tests {
     fn they_are_followed_to_the_player_that_plays() {
         let start = Instant::now();
         let on = |player: &str, song: &str, paused| Listener { player: player.into(), paused, ..sam(song, 1., start) };
-        let mut along = Along::with(on("desktop", "a", false));
+        let mut along = Along::with(on("desktop", "a", false), start);
         along.hear(&[on("phone", "b", false), on("desktop", "a", false)]);
         assert_eq!(along.theirs().player, "desktop", "both play: the one they were on");
         along.hear(&[on("phone", "b", false), on("desktop", "a", true)]);
@@ -452,9 +458,43 @@ mod tests {
     }
 
     #[test]
+    fn between_two_songs_they_are_not_looked_for_elsewhere() {
+        let start = Instant::now();
+        let on = |player: &str, song: &str, paused, secs: f32| {
+            Listener { player: player.into(), paused, ..sam(song, 1., start + at(secs)) }
+        };
+        let mut along = Along::with(on("desktop", "a", false, 0.), start);
+        // Their phone has something paused since this morning, and a tablet plays.
+        along.hear(&[on("phone", "b", true, 1.), on("tablet", "c", false, 1.)]);
+        assert_eq!(along.theirs().player, "desktop");
+        along.hear(&[on("phone", "b", true, 2.), on("desktop", "d", false, 2.)]);
+        assert_eq!(along.theirs().track.title, "d");
+        // Gone for longer, they have changed to another one that plays.
+        along.hear(&[on("phone", "b", true, 8.)]);
+        assert_eq!(along.theirs().player, "desktop");
+        along.hear(&[on("phone", "b", true, 9.), on("tablet", "c", false, 9.)]);
+        assert_eq!(along.theirs().player, "tablet");
+        // With only the paused one left, they have stopped.
+        along.hear(&[on("phone", "b", true, 25.)]);
+        assert_eq!(along.step(&here("c", 17., Sound::Playing), start + at(25.)), Step::Leave);
+    }
+
+    #[test]
+    fn joining_on_old_news_waits_for_newer() {
+        let start = Instant::now();
+        // The list was last asked for 18 seconds ago.
+        let now = start + at(18.);
+        let mut along = Along::with(sam("a", 30., start), now);
+        assert_eq!(along.step(&here("a", 0., Sound::Nothing), now), Step::Start);
+        assert_eq!(along.place(now), at(48.));
+        assert_eq!(along.step(&here("a", 62., Sound::Playing), now + at(14.)), Step::Keep);
+        assert_eq!(along.step(&here("a", 64., Sound::Playing), now + at(15.1)), Step::Leave);
+    }
+
+    #[test]
     fn their_speed_counts() {
         let start = Instant::now();
-        let along = Along::with(Listener { speed: 1.5, ..sam("a", 30., start) });
+        let along = Along::with(Listener { speed: 1.5, ..sam("a", 30., start) }, start);
         assert_eq!(along.place(start + at(10.)), at(45.));
         // Never past the song's end.
         assert_eq!(along.place(start + at(500.)), at(200.));
