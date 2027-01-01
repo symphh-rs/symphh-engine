@@ -4,9 +4,10 @@
 //! arriving, see `ahead`) → `Dsp` (levelling, equaliser, bass and treble) →
 //! `Resample` (to the output's rate) → `Fit` (to the output's channels; stereo
 //! width, mono, crossfeed, balance) → `Stretch` (another speed at the same pitch) →
-//! `Limit` (nothing over full volume) → `Faded` (the deck's fade, and its dip)
-//! → `Tap` (copy for the visualiser) → `Faded` (the volume) → one of the decks
-//! → the output device.
+//! `Limit` (nothing over full volume) → `Leap` (a soft jump within the song) →
+//! `Faded` (the deck's fade, and its dip) → `Tap` (copy for the visualiser) →
+//! `Faded` (the volume) → `Late` (silence while the song before goes down) →
+//! one of the decks → the output device.
 //! rodio is so handed sound it has nothing to convert, but for a speed that
 //! moves the pitch: that one is rodio's own.
 //! Several decks let one track fade out while the next fades in. The device
@@ -34,7 +35,7 @@ use crate::ahead::{Ahead, Wait};
 use crate::channels::{Crossfeed, Fit, Surround, carrying};
 use crate::equaliser::{Band, Biquad, MOST, MOST_FILTERS};
 use crate::limiter::{Held, Limit};
-use crate::resample::{Layout, Resample, Resampling};
+use crate::resample::{LONGEST_SPAN, Layout, Resample, Resampling};
 use crate::sources::{Arriving, Codec, sniff};
 use crate::stretch::{FASTEST, SLOWEST, Stretch, Tempo, can_keep};
 
@@ -218,6 +219,16 @@ impl Fade {
         self.level.store(level.to_bits(), Ordering::Relaxed);
     }
 
+    /// Be where it is heading. For the audio thread, while the deck is silent.
+    fn arrive(&self) {
+        self.level.store(self.target.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// How many seconds it still takes to silence, where it is heading there.
+    fn to_silence(&self) -> Option<f32> {
+        (self.target() == 0.).then(|| self.level() * self.seconds())
+    }
+
     /// The level one frame on, of which there are `rate` a second. For the
     /// audio thread alone.
     fn step(&self, rate: u32) -> f32 {
@@ -236,6 +247,13 @@ impl Fade {
 /// How long a song may take to fade out that gives way to one just told to
 /// play, while a louder one is fading out as well, in seconds.
 const GIVE_WAY: f32 = 0.03;
+
+/// The longest the sound can take to go down for a skip or to come up after a
+/// jump, in seconds.
+pub const LONGEST_CUT: f32 = 0.5;
+/// How long it takes at most to go down for a jump. It is waited for, so it is
+/// shorter than the way up.
+const JUMP_DOWN: f32 = 0.04;
 
 /// How long a change of the volume takes, in seconds.
 const VOLUME_GLIDE: f32 = 0.03;
@@ -550,6 +568,177 @@ impl<S: rodio::Source> Iterator for Faded<S> {
 impl<S: rodio::Source> rodio::Source for Faded<S> {
     fn current_span_len(&self) -> Option<usize> {
         self.source.current_span_len()
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.source.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.source.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.source.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.source.try_seek(pos)
+    }
+}
+
+/// The place a song is to go on from as soon as its sound is down.
+struct Jump {
+    /// In nanoseconds, or `NOWHERE`.
+    to: AtomicU64,
+    /// How long the sound takes to come up again there, as bits.
+    seconds: AtomicU32,
+    /// It could not be gone to.
+    failed: AtomicBool,
+}
+
+impl Jump {
+    const NOWHERE: u64 = u64::MAX;
+
+    fn new() -> Self {
+        Self { to: AtomicU64::new(Self::NOWHERE), seconds: AtomicU32::new(0), failed: AtomicBool::new(false) }
+    }
+
+    fn set(&self, to: Duration, seconds: f32) {
+        self.seconds.store(seconds.to_bits(), Ordering::Relaxed);
+        self.to.store(to.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// Stay after all.
+    fn cancel(&self) {
+        self.to.store(Self::NOWHERE, Ordering::Relaxed);
+    }
+
+    fn to(&self) -> Option<Duration> {
+        // With the song's own place, which is set before this is taken back.
+        let to = self.to.load(Ordering::Acquire);
+        (to != Self::NOWHERE).then(|| Duration::from_nanos(to))
+    }
+
+    /// It is there. A place asked for in the meantime is still to come.
+    fn arrived(&self, at: Duration) {
+        let at = at.as_nanos() as u64;
+        let _ = self.to.compare_exchange(at, Self::NOWHERE, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+/// Carries out soft jumps: the sound goes down, on from the place asked for
+/// and up again, without anyone waiting for it. Its level is its own, so that
+/// a pause, a skip or a fade in the meantime goes on as it would.
+struct Leap<S> {
+    source: S,
+    jump: Arc<Jump>,
+    /// The level of the current frame, and how much of that has been given.
+    level: f32,
+    given: u16,
+}
+
+impl<S: rodio::Source> Leap<S> {
+    /// Go one frame on, or to the place asked for where the sound is down.
+    fn step(&mut self) {
+        let to = self.jump.to();
+        if to.is_none() && self.level == 1. {
+            return;
+        }
+        let seconds = f32::from_bits(self.jump.seconds.load(Ordering::Relaxed));
+        let rate = self.source.sample_rate().get() as f32;
+        let step = |seconds: f32| 1. / (seconds.max(0.005) * rate);
+        self.level = match to {
+            Some(to) if self.level == 0. => {
+                if self.source.try_seek(to).is_err() {
+                    self.jump.failed.store(true, Ordering::Relaxed);
+                }
+                self.jump.arrived(to);
+                0.
+            }
+            Some(_) => (self.level - step(seconds.min(JUMP_DOWN))).max(0.),
+            None => (self.level + step(seconds)).min(1.),
+        };
+    }
+}
+
+impl<S: rodio::Source> Iterator for Leap<S> {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // Asked first: with a frame's last sample the source may already tell of the next.
+        let channels = self.source.channels().get();
+        if self.given == 0 {
+            self.step();
+        }
+        let mut sample = self.source.next();
+        if sample.is_none() && self.given == 0 && self.jump.to().is_some() {
+            // The song ended on the way down.
+            self.level = 0.;
+            self.step();
+            sample = self.source.next();
+        }
+        self.given = (self.given + 1) % channels;
+        sample.map(|sample| sample * self.level)
+    }
+}
+
+impl<S: rodio::Source> rodio::Source for Leap<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.source.current_span_len()
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.source.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.source.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.source.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        // `given` stays: what comes next is for the channel whose turn it is.
+        self.source.try_seek(pos)
+    }
+}
+
+/// Silence and then a song, which so begins when the one before it is down.
+/// The song is not read until then: to all who ask, it has yet to begin.
+struct Late<S> {
+    source: S,
+    /// How many samples of silence are left.
+    left: usize,
+    dip: Arc<Fade>,
+}
+
+impl<S: rodio::Source> Iterator for Late<S> {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 {
+            return self.source.next();
+        }
+        self.left -= 1;
+        if self.left == 0 {
+            // A pause that faded the sound in the meantime is not to be heard
+            // fading this song, too late.
+            self.dip.arrive();
+        }
+        Some(0.)
+    }
+}
+
+impl<S: rodio::Source> rodio::Source for Late<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        let channels = self.channels().get() as usize;
+        match self.left {
+            0 => self.source.current_span_len(),
+            left => Some(left.min((LONGEST_SPAN / channels).max(1) * channels)),
+        }
     }
 
     fn channels(&self) -> rodio::ChannelCount {
@@ -1167,6 +1356,10 @@ pub struct Player {
     /// Each song's speed and place, by its number. A song keeps them after
     /// its end, until the next is made ready.
     tempos: RefCell<Vec<(u64, Arc<Tempo>)>>,
+    /// Where each song is to jump, by its number.
+    jumps: RefCell<Vec<(u64, Arc<Jump>)>>,
+    /// How many seconds the sound takes for a skip and for a jump.
+    cuts: Cell<(f32, f32)>,
     /// The speed that is asked for, and whether songs keep their pitch at it.
     speed: Cell<f32>,
     keep_pitch: Cell<bool>,
@@ -1276,6 +1469,8 @@ impl Player {
             gains: RefCell::default(),
             waits: RefCell::default(),
             tempos: RefCell::default(),
+            jumps: RefCell::default(),
+            cuts: Cell::new((0., 0.)),
             speed: Cell::new(1.),
             keep_pitch: Cell::new(true),
             volume: Cell::new(1.),
@@ -1306,13 +1501,16 @@ impl Player {
         let mut tempos = self.tempos.borrow_mut();
         tempos.retain(|(_, tempo)| Arc::strong_count(tempo) > 1);
         tempos.push((self.started.get(), tempo.clone()));
+        let jump = Arc::new(Jump::new());
+        self.jumps.borrow_mut().push((self.started.get(), jump.clone()));
         let resampled = Resample::new(processed, rate, self.shared.clone(), layout.clone());
         let channels = rodio::ChannelCount::new(channels).unwrap_or(rodio::ChannelCount::MIN);
         let fitted = Fit::new(resampled, channels, self.shared.clone());
         let stretched = Stretch::new(fitted, tempo, audio.wait);
         let limited = Limit::new(stretched, held.clone());
         let Deck { fade, dip, volume, .. } = &self.decks[deck];
-        let faded = Faded { ends: true, ..Faded::new(limited, fade.clone()) };
+        let leaping = Leap { source: limited, jump, level: 1., given: 0 };
+        let faded = Faded { ends: true, ..Faded::new(leaping, fade.clone()) };
         let copied = Tap {
             source: Faded::new(faded, dip.clone()),
             recent: self.recent.clone(),
@@ -1329,10 +1527,20 @@ impl Player {
     /// the new one instead of being cut, and what was lined up behind it is
     /// gone. `gain_db` is the track's levelling gain. The new track is at its
     /// full level, also after a `fade_to`.
+    ///
+    /// Without a crossfade it begins once the old one is down, where `set_cuts`
+    /// has given that some time. Until its first sound it is at its beginning.
     pub fn play(&self, audio: Audio, gain_db: f32, crossfade: f32) {
         let blend = crossfade > 0. && !self.finished() && !self.deck().player.is_paused();
+        let sounds = |deck: &Deck| !deck.player.empty() && !deck.player.is_paused();
+        let (skip, _) = self.cuts.get();
+        let mut silence = 0.;
         if blend {
-            self.active.set(self.make_way(crossfade));
+            self.make_way(crossfade);
+            self.active.set(self.quietest());
+        } else if skip > 0. && self.decks.iter().any(sounds) {
+            silence = self.go_down(skip);
+            self.active.set(self.quietest());
         } else {
             for deck in &self.decks {
                 deck.player.stop();
@@ -1352,21 +1560,51 @@ impl Player {
         } else {
             deck.fade.put(1.);
         }
-        deck.player.append(self.chain(audio, self.active.get(), gain_db));
+        let (rate, channels) = self.layout;
+        let left = (silence * rate as f32).ceil() as usize * channels as usize;
+        let song = self.chain(audio, self.active.get(), gain_db);
+        deck.player.append(Late { source: song, left, dip: deck.dip.clone() });
         deck.player.play();
         self.current.set(self.started.get());
     }
 
-    /// Have all that sounds fade out, and give the deck for a new song: a free
-    /// one, or without one that with the quietest song.
-    fn make_way(&self, crossfade: f32) -> usize {
-        let level = |n: &usize| match &self.decks[*n] {
-            deck if deck.player.empty() => -1.,
-            deck => deck.fade.level(),
-        };
-        let by_level = |a: &usize, b: &usize| level(a).total_cmp(&level(b));
-        let loudest = (0..DECKS).max_by(by_level).unwrap_or(0);
-        let quietest = (0..DECKS).min_by(by_level).unwrap_or(0);
+    /// How loud a deck's song is in its fade. One without a song is below all others.
+    fn loudness(&self, deck: usize) -> f32 {
+        let Deck { player, fade, .. } = &self.decks[deck];
+        if player.empty() { -1. } else { fade.level() }
+    }
+
+    /// The deck for a new song: a free one, or without one that with the quietest song.
+    fn quietest(&self) -> usize {
+        (0..DECKS).min_by(|a, b| self.loudness(*a).total_cmp(&self.loudness(*b))).unwrap_or(0)
+    }
+
+    /// Have all that sounds go down within so many seconds, to end there, and
+    /// give how long that takes.
+    fn go_down(&self, seconds: f32) -> f32 {
+        let unheard = !self.finished() && self.sounding().is_none();
+        let mut takes = 0f32;
+        for (n, Deck { player, fade, dip, .. }) in self.decks.iter().enumerate() {
+            if player.empty() {
+                continue;
+            }
+            if unheard && n == self.active.get() {
+                // Skipped before its first sound.
+                player.stop();
+                fade.put(0.);
+                continue;
+            }
+            // One that is fading out already is not held up.
+            fade.set(0., if fade.target() == 0. { seconds.min(fade.seconds()) } else { seconds });
+            let down = [fade, dip].into_iter().filter_map(|level| level.to_silence()).reduce(f32::min);
+            takes = takes.max(down.unwrap_or(0.));
+        }
+        takes
+    }
+
+    /// Have all that sounds fade out for a song that fades in.
+    fn make_way(&self, crossfade: f32) {
+        let loudest = (0..DECKS).max_by(|a, b| self.loudness(*a).total_cmp(&self.loudness(*b))).unwrap_or(0);
         for (n, deck) in self.decks.iter().enumerate() {
             let seconds = if n != loudest {
                 GIVE_WAY
@@ -1381,7 +1619,6 @@ impl Player {
             };
             deck.fade.set(0., seconds.min(crossfade));
         }
-        quietest
     }
 
     /// Line a track up to follow the current one with no gap.
@@ -1392,7 +1629,18 @@ impl Player {
 
     /// How many tracks the current deck holds: the playing one plus any queued.
     pub fn loaded(&self) -> usize {
-        self.deck().player.len()
+        if self.finished() { 0 } else { self.deck().player.len() }
+    }
+
+    /// How skips and jumps are to sound, each in seconds up to `LONGEST_CUT`.
+    /// At 0.0, as it is at first, both are cuts.
+    ///
+    /// `skip` is for `play` without a crossfade, and `stop_softly`: how long
+    /// the old song takes to go down. `jump` is for `seek` in a song that
+    /// sounds: it goes down in up to 0.04 s, and takes that long to come up.
+    pub fn set_cuts(&self, skip: f32, jump: f32) {
+        let tidy = |seconds: f32| if seconds.is_nan() { 0. } else { seconds.clamp(0., LONGEST_CUT) };
+        self.cuts.set((tidy(skip), tidy(jump)));
     }
 
     /// Housekeeping, called regularly: lets go of what was kept for songs that
@@ -1401,6 +1649,12 @@ impl Player {
         // A source that has been dropped has let go of its gain.
         self.gains.borrow_mut().retain(|(_, gain)| Arc::strong_count(gain) > 1);
         self.waits.borrow_mut().retain(|(_, wait)| Arc::strong_count(wait) > 1);
+        self.jumps.borrow_mut().retain(|(_, jump)| {
+            if jump.failed.swap(false, Ordering::Relaxed) {
+                log::warn!("Can't seek in this track");
+            }
+            Arc::strong_count(jump) > 1
+        });
     }
 
     /// Change what the processing stage does. The resampler has read a little
@@ -1491,11 +1745,27 @@ impl Player {
             deck.player.stop();
         }
         self.tempos.borrow_mut().clear();
+        self.jumps.borrow_mut().clear();
+    }
+
+    /// `stop` for a skip to a song that has yet to be fetched: what sounds
+    /// goes down in the time `set_cuts` has for a skip. To all who ask it is
+    /// gone at once, and the next song waits until it is down.
+    pub fn stop_softly(&self) {
+        let (skip, _) = self.cuts.get();
+        if skip == 0. || self.deck().player.is_paused() {
+            return self.stop();
+        }
+        self.go_down(skip);
+        self.tempos.borrow_mut().clear();
+        self.jumps.borrow_mut().clear();
     }
 
     /// True once the current track has played to its end (or nothing is loaded).
     pub fn finished(&self) -> bool {
-        self.deck().player.empty()
+        let Deck { player, fade, .. } = self.deck();
+        // The current song only ever goes to silence when it was stopped.
+        player.empty() || fade.target() == 0.
     }
 
     /// What is known of the waiting for the song with this number. `None`
@@ -1509,8 +1779,19 @@ impl Player {
         if self.finished() {
             return None;
         }
-        // Until a new song's first sound, it is the one last told to play.
-        self.wait_of(self.recent.lock().map_or(self.current.get(), |recent| recent.owner.max(self.current.get())))
+        self.wait_of(self.song())
+    }
+
+    /// The number of the song that plays. Until a new song's first sound, it
+    /// is the one last told to play.
+    fn song(&self) -> u64 {
+        self.recent.lock().map_or(self.current.get(), |recent| recent.owner.max(self.current.get()))
+    }
+
+    /// Where the song that plays is to jump.
+    fn jump(&self) -> Option<Arc<Jump>> {
+        let song = self.song();
+        self.jumps.borrow().iter().find(|(id, _)| *id == song).map(|(_, jump)| jump.clone())
     }
 
     /// Whether the song is silent for now, because the rest of it has yet to
@@ -1527,19 +1808,38 @@ impl Player {
     }
 
     /// How far into the track playback is. Zero until a new track's first
-    /// sound, unless it has been sought in before that.
+    /// sound, unless it has been sought in before that. In a jump it is there
+    /// already.
     pub fn position(&self) -> Duration {
-        // Until a new song's first sound, it is the one last told to play.
-        let song = self.recent.lock().map_or(self.current.get(), |recent| recent.owner.max(self.current.get()));
+        if let Some(to) = self.jump().and_then(|jump| jump.to()) {
+            return to;
+        }
+        let song = self.song();
         let tempos = self.tempos.borrow();
         tempos.iter().find(|(id, _)| *id == song).map_or(Duration::ZERO, |(_, tempo)| tempo.place())
     }
 
     /// Jump to a point in the track. Refused with nothing loaded: the deck
     /// would keep the seek and carry it out on the next song it is given.
+    ///
+    /// With time for it from `set_cuts`, a song that sounds jumps softly. That
+    /// is done by the output as it reads on, so nobody waits for it here, and
+    /// no error is given for a song that cannot be sought in: it stays where
+    /// it is.
     pub fn seek(&self, to: Duration) -> Result<()> {
         if self.finished() {
             return Err(anyhow!("Nothing is loaded to seek in"));
+        }
+        let (_, soft) = self.cuts.get();
+        if let Some(jump) = self.jump() {
+            // Nothing is heard of a song that waits for the rest of itself.
+            let heard = self.sounding().is_some() && !self.waiting() && !self.broken_off();
+            if soft > 0. && heard && !self.deck().player.is_paused() {
+                jump.set(to, soft);
+                return Ok(());
+            }
+            // One that is not done yet would take the song away again.
+            jump.cancel();
         }
         // The deck counts in played time by its own speed, which it takes
         // before it seeks.
@@ -3652,6 +3952,311 @@ mod tests {
         let left: Vec<f32> = out.iter().step_by(2).copied().collect();
         assert!(left.windows(2).all(|x| x[1] <= x[0]), "it only ever goes down");
         assert!(left.ends_with(&[0.]) && out[out.len() - 1] > 0.02);
+    }
+
+    /// A player that has played half a second of a song, and its output.
+    fn half_a_second_in(cuts: (f32, f32), song: Audio) -> (System, Player) {
+        let system = System::default();
+        let player = system.player();
+        player.set_cuts(cuts.0, cuts.1);
+        player.play(song, 0., 0.);
+        system.hear(24_000);
+        (system, player)
+    }
+
+    /// The same of one steady level on the left.
+    fn on_the_left(cuts: (f32, f32)) -> (System, Player) {
+        half_a_second_in(cuts, level(0.5, 0., 9))
+    }
+
+    /// Do what waits for the output with that running, and give what is heard meanwhile.
+    fn while_heard(system: &System, act: impl FnOnce()) -> Vec<f32> {
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let heard = scope.spawn(|| {
+                let mut heard = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    heard.extend(system.hear(48));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                heard
+            });
+            act();
+            done.store(true, Ordering::Relaxed);
+            heard.join().unwrap()
+        })
+    }
+
+    fn side(heard: &[f32], n: usize) -> Vec<f32> {
+        heard.iter().skip(n).step_by(2).copied().collect()
+    }
+
+    #[test]
+    fn a_skip_cuts_until_it_is_given_time() {
+        for cuts in [(0., 0.), (f32::NAN, 0.3), (-1., 0.3)] {
+            let (system, player) = on_the_left(cuts);
+            let mut out = while_heard(&system, || player.play(level(0., 0.5, 9), 0., 0.));
+            // rodio's deck begins within 5 ms.
+            out.extend(system.hear(480));
+            assert!(side(&out, 0).iter().all(|left| [0.5, 0.].contains(left)), "{cuts:?}");
+            assert!(out.ends_with(&[0., 0.5]), "{cuts:?}");
+        }
+        let (_, player) = on_the_left((9., 0.2));
+        assert_eq!(player.cuts.get(), (LONGEST_CUT, 0.2));
+    }
+
+    #[test]
+    fn a_soft_skip_goes_down_and_then_begins() {
+        let (system, player) = on_the_left((0.15, 0.));
+        player.play(level(0., 0.5, 9), 0., 0.);
+        assert_eq!((player.loaded(), player.position()), (1, Duration::ZERO));
+        let mut out = system.hear(4_800);
+        // Until it sounds it is at its beginning, and the visualiser shows the old one.
+        assert_eq!((player.position(), player.snapshot().song), (Duration::ZERO, None));
+        assert!(player.recent().0.ends_with(&[*out.iter().rev().nth(1).unwrap() / 2.]));
+        out.extend(system.hear(9_600));
+        let (left, right) = (side(&out, 0), side(&out, 1));
+        assert!(left.windows(2).all(|x| x[1] <= x[0] && x[0] - x[1] < 0.0001), "it goes down evenly");
+        let down = left.iter().position(|x| *x == 0.).unwrap();
+        assert!((7_190..7_450).contains(&down), "after {down} frames");
+        let begins = right.iter().position(|x| *x != 0.).unwrap();
+        assert!((down..down + 260).contains(&begins), "{begins}, and it was silent at {down}");
+        assert!(right[begins..].iter().all(|x| *x == 0.5), "at its full level");
+        assert_at(&player, (14_400 - begins) as f32 / 48_000., 0.001);
+        assert_eq!((busy(&player), player.snapshot().song), (1, Some((48_000, 2))));
+    }
+
+    #[test]
+    fn a_soft_skip_does_not_click() {
+        let system = System::default();
+        let player = system.player();
+        player.set_cuts(0.15, 0.);
+        player.play(hum(50., 9), 0., 0.);
+        // Where the tone is at its highest.
+        let mut out = system.hear(24_240);
+        player.play(hum(40., 9), 0., 0.);
+        out.extend(system.hear(24_000));
+        assert_no_click(&out, 48_000, 2, "a skip");
+        // Again and again before the new one begins, and as soon as it has.
+        for (n, frames) in [2_400, 1_200, 4_800, 480, 8_400, 9_600, 24_000].into_iter().enumerate() {
+            player.play(hum(30. + n as f32, 9), 0., 0.);
+            assert_eq!((player.loaded(), player.position()), (1, Duration::ZERO));
+            out.extend(system.hear(frames));
+        }
+        assert_no_click(&out, 48_000, 2, "seven skips");
+        assert_eq!((busy(&player), player.loaded()), (1, 1));
+        player.poll();
+        assert_eq!((player.gains.borrow().len(), player.jumps.borrow().len()), (1, 1));
+    }
+
+    #[test]
+    fn a_song_skipped_before_it_began_is_not_heard() {
+        let (system, player) = on_the_left((0.15, 0.));
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            player.play(level(0., 0.5, 9), 0., 0.);
+            out.extend(system.hear(1_200));
+        }
+        player.play(level(0.25, 0., 9), 0., 0.);
+        out.extend(system.hear(9_600));
+        assert!(side(&out, 1).iter().all(|right| *right == 0.));
+        // It waited no longer than the first one took.
+        let left = side(&out, 0);
+        let down = left.iter().position(|x| *x == 0.).unwrap();
+        assert!((7_190..7_450).contains(&down), "after {down} frames");
+        assert!(left[down + 480..].iter().all(|x| *x == 0.25));
+    }
+
+    #[test]
+    fn a_soft_skip_comes_after_all_that_still_sounds() {
+        // A song that ends by itself on the way down holds nothing up.
+        let system = System::default();
+        let player = system.player();
+        player.set_cuts(0.15, 0.);
+        player.play(level(0.5, 0., 1), 0., 0.);
+        system.hear(48_000 - 2_400);
+        player.play(level(0., 0.5, 9), 0., 0.);
+        let right = side(&system.hear(9_600), 1);
+        assert!(right[..7_200].iter().all(|x| *x == 0.) && right[7_500..].iter().all(|x| *x == 0.5));
+        // Two in a crossfade both go down.
+        player.play(level(0.5, 0., 9), 0., 1.);
+        system.hear(24_000);
+        player.play(level(0.25, 0.25, 9), 0., 0.);
+        let out = system.hear(9_600);
+        let quiet = out.chunks(2).position(|frame| frame == [0., 0.]).unwrap();
+        assert!((3_500..3_900).contains(&quiet), "both were half way down: {quiet}");
+        assert!(out.ends_with(&[0.25, 0.25]) && out.iter().all(|x| *x <= 0.2501));
+        assert_eq!(busy(&player), 1);
+    }
+
+    #[test]
+    fn a_pause_in_a_soft_skip_is_kept() {
+        let (system, player) = on_the_left((0.15, 0.));
+        player.play(level(0., 0.5, 9), 0., 0.);
+        system.hear(2_400);
+        // Paused with a fade, as the apps do it, which ends after the song would begin.
+        player.fade_to(0., 0.1);
+        assert!(side(&system.hear(7_200), 1).iter().all(|right| *right == 0.), "it does not begin to go down");
+        player.pause();
+        system.hear(4_800);
+        let at = player.position();
+        system.hear(4_800);
+        assert_eq!(player.position(), at);
+        player.resume();
+        player.fade_to(1., 0.05);
+        assert!(system.hear(4_800).ends_with(&[0., 0.5]));
+        // With the music paused there is nothing to go down.
+        player.pause();
+        system.hear(480);
+        while_heard(&system, || player.play(level(0.25, 0., 9), 0., 0.));
+        assert!(system.hear(480).ends_with(&[0.25, 0.]));
+    }
+
+    #[test]
+    fn a_song_stopped_softly_is_gone_at_once_and_heard_going() {
+        let (system, player) = on_the_left((0.15, 0.));
+        player.queue(level(0., 0.5, 9), 0.);
+        player.stop_softly();
+        assert!(player.finished() && player.seek(Duration::from_secs(1)).is_err());
+        assert_eq!((player.loaded(), player.position(), player.snapshot().song), (0, Duration::ZERO, None));
+        let mut out = system.hear(2_400);
+        // The next one is here before the sound is down, and waits for it.
+        player.play(level(0., 0.25, 9), 0., 1.);
+        assert!(!player.finished());
+        out.extend(system.hear(9_600));
+        let (left, right) = (side(&out, 0), side(&out, 1));
+        assert!(left.windows(2).all(|x| x[1] <= x[0] && x[0] - x[1] < 0.0001));
+        let down = left.iter().position(|x| *x == 0.).unwrap();
+        assert!((7_190..7_450).contains(&down), "after {down} frames");
+        assert!(right[..down].iter().all(|x| *x == 0.) && right[down + 480..].iter().all(|x| *x == 0.25));
+        // Or it comes later, and begins at once.
+        player.stop_softly();
+        assert!(system.hear(9_600).ends_with(&[0., 0.]) && busy(&player) == 0);
+        player.play(level(0.25, 0., 9), 0., 0.);
+        assert!(system.hear(480).ends_with(&[0.25, 0.]));
+        // Without time for it, it is a stop like any other.
+        player.set_cuts(0., 0.);
+        player.stop_softly();
+        assert!(system.hear(480).ends_with(&[0., 0.]) && busy(&player) == 0);
+    }
+
+    /// Ten seconds whose level tells which of them it is, on both sides.
+    fn stairs() -> Audio {
+        let second = |n: usize| [(n + 1) as f32 / 20.; 2].repeat(48_000);
+        audio(48_000, 2, (0..10).flat_map(second).collect())
+    }
+
+    #[test]
+    fn a_soft_jump_goes_down_and_up_again_at_the_new_place() {
+        let (system, player) = half_a_second_in((0., 0.15), stairs());
+        // With nobody reading the output, so it cannot have waited for that.
+        player.seek(Duration::from_secs(5)).unwrap();
+        assert_eq!(player.position(), Duration::from_secs(5), "told from the start");
+        let out = side(&system.hear(24_000), 0);
+        let down = out.iter().position(|x| *x == 0.).unwrap();
+        assert!((1_910..1_930).contains(&down), "after {down} frames");
+        assert!(out[..down].windows(2).all(|x| x[1] < x[0]), "down");
+        assert!(out[down + 1..down + 7_150].windows(2).all(|x| x[1] > x[0]), "and up");
+        assert!(out[down + 7_250..].iter().all(|x| *x == 0.3), "{}", out[out.len() - 1]);
+        assert_at(&player, 5. + (24_000 - down) as f32 / 48_000., 0.001);
+    }
+
+    #[test]
+    fn a_soft_jump_does_not_click() {
+        let system = System::default();
+        let player = system.player();
+        player.set_cuts(0., 0.15);
+        player.play(hum(50., 9), 0., 0.);
+        let mut out = system.hear(24_240);
+        // On to where the tone is at its lowest, and again on the way down and up.
+        for (at, frames) in [(5_015, 24_000), (1_015, 960), (7_005, 4_800), (2_015, 24_000)] {
+            player.seek(Duration::from_millis(at)).unwrap();
+            out.extend(system.hear(frames));
+        }
+        assert_no_click(&out, 48_000, 2, "four jumps");
+        assert_at(&player, 2.515 - JUMP_DOWN, 0.03);
+        // At another speed the place is still one in the song.
+        for keep in [true, false] {
+            player.set_speed(2., keep);
+            player.seek(Duration::from_secs(4)).unwrap();
+            system.hear(24_000);
+            assert_at(&player, 5., 0.15);
+        }
+    }
+
+    #[test]
+    fn quick_soft_jumps_add_up_and_the_last_one_counts() {
+        let (system, player) = half_a_second_in((0., 0.15), stairs());
+        for n in 1..=3 {
+            // As an app does it: so much further than where it is.
+            player.seek(player.position() + Duration::from_secs(2)).unwrap();
+            assert_at(&player, 0.5 + 2. * n as f32, 0.01);
+            system.hear(480);
+        }
+        assert!(system.hear(14_400).ends_with(&[0.35, 0.35]));
+        assert_at(&player, 6.75, 0.05);
+    }
+
+    #[test]
+    fn a_jump_in_a_pause_does_not_start_the_sound() {
+        let (system, player) = half_a_second_in((0., 0.15), stairs());
+        // Paused before the sound is down for a jump, which the next one takes the place of.
+        player.seek(Duration::from_secs(7)).unwrap();
+        system.hear(480);
+        player.pause();
+        system.hear(480);
+        let heard = while_heard(&system, || player.seek(Duration::from_secs(3)).unwrap());
+        assert!(heard.into_iter().chain(system.hear(9_600)).all(|sample| sample == 0.));
+        assert_eq!(player.position(), Duration::from_secs(3));
+        player.resume();
+        assert!(system.hear(9_600).ends_with(&[0.2, 0.2]));
+        assert_at(&player, 3.2, 0.01);
+    }
+
+    #[test]
+    fn a_song_that_ends_on_the_way_down_still_jumps() {
+        let system = System::default();
+        let player = system.player();
+        player.set_cuts(0., 0.1);
+        player.play(stairs(), 0., 0.);
+        player.queue(level(-0.5, -0.5, 9), 0.);
+        system.hear(48_000 * 10 - 960);
+        player.seek(Duration::from_secs(2)).unwrap();
+        let out = system.hear(9_600);
+        assert!(out.iter().all(|x| *x >= 0.) && out.ends_with(&[0.15, 0.15]), "{:?}", out.last());
+        assert_eq!(player.loaded(), 2, "the next one is still to come");
+        assert_at(&player, 2.18, 0.01);
+    }
+
+    /// The jump and the fade of a pause or a skip do not undo each other.
+    #[test]
+    fn a_soft_jump_leaves_the_other_fades_alone() {
+        let (system, player) = on_the_left((0.1, 0.1));
+        player.seek(Duration::from_secs(3)).unwrap();
+        player.fade_to(0., 0.01);
+        system.hear(960);
+        assert!(system.hear(14_400).iter().all(|sample| *sample == 0.), "it stays down");
+        player.fade_to(1., 0.01);
+        assert!(system.hear(960).ends_with(&[0.5, 0.]));
+        player.seek(Duration::from_secs(6)).unwrap();
+        system.hear(240);
+        player.play(level(0., 0.5, 9), 0., 0.);
+        let out = system.hear(9_600);
+        assert!(out.ends_with(&[0., 0.5]) && player.position() < Duration::from_millis(101));
+        assert!(side(&out, 0)[4_900..].iter().all(|left| *left == 0.));
+    }
+
+    #[test]
+    fn a_soft_jump_asks_for_no_room() {
+        let player = player(RATE);
+        let mut chain = player.chain(audio(RATE, 2, noise(2, 4 * RATE as usize)), 0, 0.);
+        chain.by_ref().take(RATE as usize / 2).for_each(drop);
+        let jump = player.jumps.borrow()[0].1.clone();
+        let before = ASKED.get();
+        jump.set(Duration::from_secs(2), 0.1);
+        chain.by_ref().take(RATE as usize / 2).for_each(drop);
+        assert_eq!(ASKED.get(), before);
+        assert_eq!(jump.to(), None);
     }
 
     #[test]
