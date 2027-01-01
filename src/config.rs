@@ -12,6 +12,7 @@ use crate::dictionary::Dictionary;
 use crate::given::Given;
 use crate::history::History;
 use crate::library::{LyricsTiming, Track};
+use crate::stretch::{FASTEST, SLOWEST};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -333,6 +334,8 @@ impl Playback {
         self.levelling_preamp = Self::level(self.levelling_preamp);
         self.unlevelled_gain = Self::level(self.unlevelled_gain);
         self.semitones = crate::stretch::tidy_key(self.semitones);
+        // As the player does it. Servers are told this speed as well.
+        self.speed = if self.speed.is_nan() { 1. } else { self.speed.clamp(SLOWEST, FASTEST) };
         self
     }
 
@@ -1761,6 +1764,15 @@ mod tests {
         assert_eq!((playback.effects.width, playback.effects.bass, playback.effects.treble), (1., 0., 0.));
         assert!(playback.keep_pitch && !playback.album_in_order_only);
         assert_eq!(playback.semitones, 0.);
+    }
+
+    #[test]
+    fn a_speed_out_of_range_is_brought_into_it() {
+        for (set, read) in [("0", SLOWEST), ("-1", SLOWEST), ("1e30", FASTEST), ("1.25", 1.25), ("1e999", 1.)] {
+            let playback = settings_from(&format!(r#"{{"playback":{{"speed":{set}}}}}"#)).0.playback;
+            assert_eq!(playback.speed, read, "{set}");
+        }
+        assert_eq!(Playback { speed: f32::NAN, ..Playback::default() }.tidied().speed, 1.);
     }
 
     #[test]

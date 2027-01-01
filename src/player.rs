@@ -4058,6 +4058,73 @@ mod tests {
         assert_at(&player, 2., 0.05);
     }
 
+    /// A song's server works out by itself where the song has got to. It has
+    /// to be right about that in any key, and while there is no output.
+    #[test]
+    fn a_server_is_told_where_a_song_is_in_any_key_and_without_an_output() {
+        use crate::scrobble::Listening;
+        use crate::sources::PlayReport;
+        let track = serde_json::from_value(serde_json::json!({
+            "source_id": "src", "locator": {"Subsonic": "s1"},
+            "title": "Song", "artist": "Art", "album": "Alb", "album_artist": "Art",
+            "disc": 1, "number": 1, "secs": 60, "added": 0, "cover": null, "cover_id": null,
+        }))
+        .unwrap();
+        let system = System::default();
+        let player = system.player();
+        player.play(audio(48_000, 2, noise(2, 48_000 * 60)), 0., 0.);
+        let (begun, mut tenths, mut speed) = (Instant::now(), 0, 1.);
+        let mut listening = Listening::begin(&track, Duration::ZERO, 0);
+        listening.said(true, speed, begun);
+        // A tenth of a second goes by. What the server is told then, if it is wrong.
+        let mut look = |listening: &mut Listening, speed: f32, sounds: bool| {
+            if sounds {
+                system.hear(4_800);
+            }
+            tenths += 1;
+            let now = begun + Duration::from_millis(100) * tenths;
+            let place = player.position();
+            listening.reached(place);
+            listening.astray(place, sounds, speed, now).then(|| {
+                listening.moved_to(place);
+                listening.said(sounds, speed, now);
+                listening.still(!sounds)
+            })
+        };
+        // The key does not count into the time, whenever it is moved.
+        for key in [0., 3., -6., 0.5, 0.] {
+            player.set_key(key);
+            for _ in 0..20 {
+                assert_eq!(look(&mut listening, speed, true), None, "{key} semitones");
+            }
+        }
+        // The speed does, with the key or without, and is told once.
+        for (next, keep, key) in [(1.5, true, 4.), (1.5, false, 4.), (0.5, true, -3.), (4., true, -6.), (1., true, 2.)] {
+            player.set_speed(next, keep);
+            player.set_key(key);
+            let told = (0..25).filter(|_| look(&mut listening, next, true).is_some()).count();
+            assert_eq!(told, (next != speed) as usize, "{next} times, {key} semitones");
+            speed = next;
+        }
+
+        // Without an output the song stands still, and that is told once.
+        system.report(0, rodio::CpalErrorKind::DeviceNotAvailable);
+        assert!(player.output_lost());
+        let at = player.position();
+        let told: Vec<_> = (0..30).filter_map(|_| look(&mut listening, speed, false)).collect();
+        assert_eq!(told, [PlayReport::Still { at, paused: true }]);
+        // A jump gives up at once. The song is where it was for as long as it
+        // is asked for, and the server goes by that.
+        let to = at + Duration::from_secs(15);
+        assert!(player.seek(to).is_err());
+        assert_eq!(player.position(), at);
+        assert_eq!((0..30).filter_map(|_| look(&mut listening, speed, false)).count(), 0);
+        player.reopen_output().unwrap();
+        let told: Vec<_> = (0..30).filter_map(|_| look(&mut listening, speed, true)).collect();
+        let [PlayReport::Still { at, paused: false }] = told[..] else { panic!("{told:?}") };
+        assert!(at.abs_diff(to) < Duration::from_millis(200), "{at:?}");
+    }
+
     #[test]
     fn a_closed_output_is_opened_again_for_a_new_song_or_place() {
         let system = System::default();
