@@ -1481,7 +1481,7 @@ mod tests {
         let artists: Vec<String> = (0..songs / 20).map(|_| name()).collect();
         let song = |n: usize| {
             let (album, artist) = (n / 8, &artists[n / 8 % artists.len()]);
-            let by = if n % 9 == 0 { &artists[n % artists.len()] } else { artist };
+            let by = if n.is_multiple_of(9) { &artists[n % artists.len()] } else { artist };
             let named = Track { album_artist: artist.clone(), ..track(by, &words[album], n as u32 % 8, "", n as i64) };
             Track { title: name(), ..named }
         };
