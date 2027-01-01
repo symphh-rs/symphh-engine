@@ -1389,7 +1389,12 @@ fn keep_output<S>(
         reports = fresh;
         let _ = answer.send(Ok((opened.output, reports.clone())));
     }
-    // The player is gone, and the device stays open all the same.
+    // The player is gone, and the device stays open all the same, unless a seek
+    // still waited for it. That one is answered by whoever reads on.
+    for sound in sounds.iter_mut().flatten() {
+        let (channels, rate) = (rodio::Source::channels(sound), rodio::Source::sample_rate(sound));
+        sound.take(channels.get() as usize * rate.get() as usize / 50).for_each(drop);
+    }
     loop {
         std::thread::park();
     }
@@ -1483,7 +1488,9 @@ impl Player {
             }
         })?;
         let (decks, output) = rx.recv().context("audio thread stopped before it started")??;
-        Ok(Self { reports: RefCell::new(told), asks, ..Self::with_decks(decks, output) })
+        let mut player = Self::with_decks(decks, output);
+        (player.reports, player.asks) = (RefCell::new(told), asks);
+        Ok(player)
     }
 
     /// Whether the device sound went to is gone, headphones pulled out for
@@ -2026,6 +2033,18 @@ impl Player {
         match self.keep_pitch.get() && can_keep(rate, channels) {
             true => (self.speed.get(), 1.),
             false => (1., self.speed.get()),
+        }
+    }
+}
+
+impl Drop for Player {
+    /// A seek that gave up on a stopped output waits on in its thread. It only
+    /// gets an answer from a sound that is read, so the output is closed, and
+    /// the thread that held it reads the sounds.
+    fn drop(&mut self) {
+        self.decks.iter().for_each(|deck| deck.player.stop());
+        if self.decks.iter().any(|deck| Arc::strong_count(&deck.player) > 1) {
+            let _ = self.asks.send(Ask::Close(channel().0));
         }
     }
 }
@@ -3950,6 +3969,31 @@ mod tests {
         })
         .expect("it came back");
         assert!((at - 7.).abs() < 0.05, "{at}");
+    }
+
+    #[test]
+    fn a_seek_that_still_waits_ends_with_the_player() {
+        for closed in [false, true] {
+            let system = System::default();
+            let player = system.player();
+            player.play(hum(440., 8), 0., 0.);
+            system.hear(4_800);
+            if closed {
+                player.close_output().unwrap();
+            } else {
+                system.report(0, rodio::CpalErrorKind::DeviceNotAvailable);
+            }
+            assert!(player.seek(Duration::from_secs(5)).is_err());
+            // The seek's thread holds it for as long as it waits.
+            let held = Arc::downgrade(&player.decks[player.active.get()].player);
+            assert_eq!(held.strong_count(), 2);
+            drop(player);
+            let since = Instant::now();
+            while held.strong_count() > 0 && since.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(held.strong_count(), 0, "closed before: {closed}");
+        }
     }
 
     #[test]
