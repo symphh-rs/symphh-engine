@@ -320,8 +320,9 @@ impl Feed {
         let arrives = std::mem::replace(&mut self.late[self.at], frame[1] - frame[0]);
         self.at = (self.at + 1) % self.late.len();
         self.dull += self.pace * (f64::from(arrives) - self.dull);
-        // Numbers this small are slow to reckon with, and nothing is heard of them.
-        if self.dull.abs() < 1e-30 {
+        // Numbers this small are slow to reckon with, and nothing is heard of
+        // them. And what is no number would stay for the rest of the song.
+        if self.dull.is_nan() || self.dull.abs() < 1e-30 {
             self.dull = 0.;
         }
         let over = self.share.step() * self.dull as f32;
@@ -901,6 +902,18 @@ mod tests {
         assert!(fitted.by_ref().take(4_800).last().unwrap() > 0.3);
         fitted.try_seek(Duration::from_millis(750)).unwrap();
         assert!(fitted.all(|sample| sample == 0.));
+    }
+
+    #[test]
+    fn a_sample_that_is_no_number_does_not_stay_in_the_crossfeed() {
+        for odd in [f32::NAN, f32::INFINITY] {
+            let mut song = noise(4_000);
+            song[200] = odd;
+            let out: Vec<f32> = fit_with(buffer(2, song), 2, fed(Crossfeed::Strong)).collect();
+            // The limiter makes silence of what is left of it.
+            let gone = out.iter().rposition(|sample| !sample.is_finite()).unwrap();
+            assert!(gone < 240, "{odd}: still there at {gone}");
+        }
     }
 
     #[test]
