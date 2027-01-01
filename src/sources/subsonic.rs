@@ -29,12 +29,27 @@ fn is_json(response: &ureq::http::Response<ureq::Body>) -> bool {
 /// that goes silent part-way would be waited for without end.
 const JSON_BODY_TIME: Duration = Duration::from_secs(3 * 60);
 
-/// Whether the servers asked so far take `reportPlayback`, by address, and when
-/// they were asked. `None` is for one that gave no answer.
-static TAKES_REPORTS: Mutex<BTreeMap<String, (Option<bool>, Instant)>> = Mutex::new(BTreeMap::new());
+/// What is known of the extensions a server has of OpenSubsonic.
+#[derive(Clone, Default)]
+struct Extensions {
+    /// The list it last gave, and when. `None` in it is for a server that
+    /// answered without one.
+    list: Option<(Option<Vec<String>>, Instant)>,
+    /// When it last gave no answer, if that was since.
+    silent: Option<Instant>,
+}
 
-/// A server that does not take them may be a newer one the next time it is
-/// asked; one that did not answer may have been out of reach.
+impl Extensions {
+    fn has(&self, extension: &str) -> bool {
+        matches!(&self.list, Some((Some(list), _)) if list.iter().any(|has| has == extension))
+    }
+}
+
+/// The extensions of the servers asked so far, by address.
+static EXTENSIONS: Mutex<BTreeMap<String, Extensions>> = Mutex::new(BTreeMap::new());
+
+/// A server without an extension may be a newer one the next time it is asked;
+/// one that did not answer may have been out of reach.
 const ASK_AGAIN: Duration = Duration::from_secs(5 * 60);
 const ASK_AGAIN_SOON: Duration = Duration::from_secs(60);
 
@@ -381,8 +396,40 @@ impl Client {
     /// Whether the server's list of what it has of OpenSubsonic is without this
     /// extension. False if it gives no such list.
     fn does_without(&self, extension: &str) -> bool {
-        let list = self.get_json("getOpenSubsonicExtensions", &[]).ok().and_then(|response| response.extensions);
-        list.is_some_and(|list| !list.iter().any(|has| has.name == extension))
+        // A call has just failed, and a song may be remembered by this as one
+        // without lyrics: only a list from just now is good enough.
+        let list = self.extensions(ASK_AGAIN_SOON).ok().flatten();
+        list.is_some_and(|list| !list.iter().any(|has| has == extension))
+    }
+
+    fn known_extensions(&self) -> Extensions {
+        let all = EXTENSIONS.lock().unwrap_or_else(|held| held.into_inner());
+        all.get(&self.base).cloned().unwrap_or_default()
+    }
+
+    /// The server's list of what it has of OpenSubsonic, no older than this.
+    /// `None` if it answers without one. One that gives no answer is not asked
+    /// again at once, and what it said before is kept.
+    fn extensions(&self, no_older: Duration) -> Result<Option<Vec<String>>> {
+        let known = self.known_extensions();
+        if let Some((list, when)) = known.list
+            && when.elapsed() < no_older
+        {
+            return Ok(list);
+        }
+        if known.silent.is_some_and(|when| when.elapsed() < ASK_AGAIN_SOON) {
+            bail!("{} did not say what it can do.", self.base);
+        }
+        let answer = self
+            .get_json("getOpenSubsonicExtensions", &[])
+            .map(|response| response.extensions.map(|list| list.into_iter().map(|has| has.name).collect::<Vec<_>>()));
+        let mut all = EXTENSIONS.lock().unwrap_or_else(|held| held.into_inner());
+        let known = all.entry(self.base.clone()).or_default();
+        match &answer {
+            Ok(list) => *known = Extensions { list: Some((list.clone(), Instant::now())), silent: None },
+            Err(_) => known.silent = Some(Instant::now()),
+        }
+        answer
     }
 
     pub fn cover(&self, cover_id: &str) -> Result<Vec<u8>> {
@@ -393,19 +440,11 @@ impl Client {
     /// say about a song's playing, and so can tell the same of others. An
     /// OpenSubsonic extension (`playbackReport`); Navidrome has it since 0.62.
     pub fn takes_reports(&self) -> Result<bool> {
-        let known = TAKES_REPORTS.lock().unwrap_or_else(|held| held.into_inner()).get(&self.base).copied();
-        match known {
-            Some((Some(true), _)) => return Ok(true),
-            Some((Some(false), when)) if when.elapsed() < ASK_AGAIN => return Ok(false),
-            Some((None, when)) if when.elapsed() < ASK_AGAIN_SOON => bail!("{} did not say what it can do.", self.base),
-            _ => {}
+        const REPORTS: &str = "playbackReport";
+        if self.known_extensions().has(REPORTS) {
+            return Ok(true);
         }
-        let answer = self.get_json("getOpenSubsonicExtensions", &[]).map(|response| {
-            response.extensions.unwrap_or_default().iter().any(|extension| extension.name == "playbackReport")
-        });
-        let said = (answer.as_ref().ok().copied(), Instant::now());
-        TAKES_REPORTS.lock().unwrap_or_else(|held| held.into_inner()).insert(self.base.clone(), said);
-        answer
+        Ok(self.extensions(ASK_AGAIN)?.is_some_and(|list| list.iter().any(|has| has == REPORTS)))
     }
 
     /// Who else has a song of this server on, and how far in they are.
@@ -1305,6 +1344,63 @@ mod tests {
         // Not asked again at once.
         assert_eq!(asked.len(), 2, "{asked:?}");
         assert!(asked[1].starts_with("GET /rest/scrobble.view?"), "{}", asked[1]);
+    }
+
+    /// All that is known of this server was learnt so long ago.
+    fn age_extensions(base: &str, by: Duration) {
+        let mut all = EXTENSIONS.lock().unwrap();
+        let Extensions { list, silent } = all.get_mut(base).expect("it was asked");
+        for when in list.iter_mut().map(|(_, when)| when).chain(silent) {
+            *when = when.checked_sub(by).unwrap();
+        }
+    }
+
+    /// Lyrics and reports go by the same list, and each needs it in its way.
+    #[test]
+    fn a_server_is_asked_once_for_what_lyrics_and_reports_go_by() {
+        // What it says it has, `None` being no answer. It knows no other call.
+        let has = std::sync::Arc::new(Mutex::new(Some("formPost")));
+        let now = has.clone();
+        let server = StandIn::answering(move |request| match *now.lock().unwrap() {
+            _ if !request.contains("getOpenSubsonicExtensions") => StandIn::json(
+                r#"{"subsonic-response":{"status":"failed","openSubsonic":true,"error":{"code":0,"message":"no"}}}"#,
+            ),
+            Some(name) => StandIn::json(&format!(
+                r#"{{"subsonic-response":{{"status":"ok","openSubsonic":true,"openSubsonicExtensions":[{{"name":"{name}"}}]}}}}"#
+            )),
+            None => "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
+        });
+        let client = client_of(&server.base);
+        let asked = || server.asked_for().iter().filter(|line| line.contains("getOpenSubsonicExtensions")).count();
+        assert!(!client.takes_reports().unwrap());
+        assert_eq!(client.lyrics("s1").unwrap(), None);
+        assert_eq!(client_of(&server.base).lyrics("s2").unwrap(), None);
+        assert_eq!(asked(), 1, "one list for both");
+
+        // It was updated. A failed call for lyrics goes by no old list, and
+        // what it brings to light counts for reports as well.
+        *has.lock().unwrap() = Some("playbackReport");
+        age_extensions(&server.base, ASK_AGAIN_SOON);
+        assert!(!client.takes_reports().unwrap(), "not asked for that yet");
+        assert_eq!(client.lyrics("s1").unwrap(), None);
+        assert!(client.takes_reports().unwrap());
+        assert_eq!(asked(), 2);
+
+        // It is out of reach: nobody knows whether it has lyrics, but it still
+        // takes reports, and it is not asked at every song.
+        *has.lock().unwrap() = None;
+        age_extensions(&server.base, ASK_AGAIN);
+        for _ in 0..2 {
+            assert!(client.lyrics("s1").is_err());
+            assert!(client.takes_reports().unwrap());
+        }
+        assert_eq!(asked(), 3);
+        // And back, without reports: what it says now is what counts.
+        *has.lock().unwrap() = Some("songLyrics");
+        age_extensions(&server.base, ASK_AGAIN_SOON);
+        assert!(client.lyrics("s1").is_err(), "it has the call, which failed");
+        assert!(!client.takes_reports().unwrap());
+        assert_eq!(asked(), 4);
     }
 
     #[test]
