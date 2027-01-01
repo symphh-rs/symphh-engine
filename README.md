@@ -33,6 +33,8 @@ This is everything the player does that needs no window, as a Rust library:
   translation.
 - **What is kept.** Settings, sources, the saved queue, likes and playlists,
   the play record, sign-in tokens, and telling a server what was played.
+  Settings, sources, likes and playlists that cannot be read are never written
+  over, and one odd setting costs only itself.
 
 It has no user interface and draws nothing. The desktop app is built on GPUI
 and a phone app is being made; the engine is what they are meant to share.

@@ -2,9 +2,11 @@
 //! directory. Secrets are never written here; see `secrets`.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::dictionary::Dictionary;
 use crate::given::Given;
@@ -562,19 +564,197 @@ impl Settings {
     }
 }
 
+/// The settings as saved. What cannot be read of them has its default, and
+/// the file as it was is kept under another name (see `set_aside`).
 pub fn load_settings() -> Settings {
     let Ok(dir) = config_dir() else { return Settings::default() };
-    std::fs::read_to_string(dir.join("settings.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
-        .map(|settings| Settings { playback: settings.playback.clone().tidied(), ..settings })
-        .unwrap_or_default()
+    let path = dir.join("settings.json");
+    let bytes = match read(&path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Settings::default(),
+        Err(err) => {
+            log::warn!("the default settings are used: {err:#}");
+            return Settings::default();
+        }
+    };
+    // What is no text has no settings in it either.
+    let text = std::str::from_utf8(&bytes).unwrap_or_default();
+    let (settings, left_out) = settings_from(text);
+    if left_out {
+        // Where some could be read the file stays, as it still holds those.
+        let kept = if fields(text).is_some() { copy_aside(&path, &bytes) } else { set_aside(&path) };
+        match kept {
+            Ok(kept) => log::warn!("not all settings could be read; the file as it was is {}", kept.display()),
+            Err(err) => {
+                log::warn!("not all settings could be read, and {} could not be kept: {err}", path.display());
+                note(&path, false);
+            }
+        }
+    }
+    settings
+}
+
+/// The settings in the text of their file, and whether anything was left out.
+/// What cannot be read, such as a choice only a later version knows, costs
+/// itself alone and has its default. Names that are not known do not count.
+pub fn settings_from(text: &str) -> (Settings, bool) {
+    let Some(written) = fields(text) else { return (Settings::default(), true) };
+    let (read, left_out) = match serde_json::from_str::<Settings>(text) {
+        Ok(read) => (read, false),
+        Err(_) => {
+            let defaults = serde_json::to_value(Settings::default()).unwrap_or_default();
+            let reads = |value: &Value| Settings::deserialize(value).is_ok();
+            let read = as_far_as_it_reads(&defaults, &Value::Object(written), &reads);
+            (Settings::deserialize(&read).unwrap_or_default(), true)
+        }
+    };
+    (Settings { playback: read.playback.clone().tidied(), ..read }, left_out)
+}
+
+/// What a file of settings says, or `None` when it is not such a file at all.
+fn fields(text: &str) -> Option<serde_json::Map<String, Value>> {
+    serde_json::from_str(text).ok()
+}
+
+/// What is `written`, if it `reads`. If not, its fields one by one, with the
+/// `default` in place of each that is at fault, and of a list the items that
+/// can be read.
+fn as_far_as_it_reads(default: &Value, written: &Value, reads: &dyn Fn(&Value) -> bool) -> Value {
+    if reads(written) {
+        return written.clone();
+    }
+    match (default, written) {
+        (Value::Object(default), Value::Object(written)) => {
+            let mut whole = default.clone();
+            for (name, field) in written {
+                let with = |field: &Value| {
+                    let mut whole = whole.clone();
+                    whole.insert(name.clone(), field.clone());
+                    Value::Object(whole)
+                };
+                let default = whole.get(name).unwrap_or(&Value::Null);
+                let read = as_far_as_it_reads(default, field, &|field| reads(&with(field)));
+                whole.insert(name.clone(), read);
+            }
+            Value::Object(whole)
+        }
+        (Value::Array(_), Value::Array(written)) => {
+            let alone = |item: &&Value| reads(&Value::Array(vec![(*item).clone()]));
+            let list = Value::Array(written.iter().filter(alone).cloned().collect());
+            // A list of a set length does not read with items left out.
+            if reads(&list) { list } else { default.clone() }
+        }
+        _ => default.clone(),
+    }
+}
+
+/// Our files that were there and could not be read, or not made sense of, the
+/// last time. What is saved then does not come out of them, and saved over
+/// them it would cost all that is in them.
+static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Remember whether a file could be read.
+fn note(path: &Path, read: bool) {
+    let mut unread = UNREAD.lock().unwrap_or_else(PoisonError::into_inner);
+    unread.retain(|other| other != path);
+    if !read {
+        unread.push(path.to_path_buf());
+    }
+}
+
+/// What is in one of our files, or `None` when there is none yet.
+fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+    let read = match std::fs::read(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    };
+    note(path, read.is_ok());
+    read.with_context(|| format!("reading {}", path.display()))
+}
+
+/// The error of `load_sources` and `load_collections` for a file that was read
+/// and is not what it should be: damaged, or written by a later version. Call
+/// `set_aside` with its path: until then nothing is saved in its place.
+///
+/// It tells where the fault is and not what is there, which may be private.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Broken {
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+}
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { path, line, column } = self;
+        write!(f, "{} is damaged or from a later version (line {line}, column {column})", path.display())
+    }
+}
+
+impl std::error::Error for Broken {}
+
+/// One of our files, or an empty one when there is none yet.
+fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    let Some(bytes) = read(path)? else { return Ok(T::default()) };
+    serde_json::from_slice(&bytes).map_err(|err| {
+        note(path, false);
+        Broken { path: path.to_path_buf(), line: err.line(), column: err.column() }.into()
+    })
 }
 
 /// Write a file so that it is whole or as it was before, also when the power
-/// goes: a phone may be out of battery at any moment.
+/// goes: a phone may be out of battery at any moment. One that is there but
+/// could not be read is left alone.
 fn put(path: &Path, text: &str) -> Result<()> {
+    let unread = UNREAD.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|other| other == path);
+    if unread && path.try_exists().unwrap_or(true) {
+        bail!("{} could not be read, so nothing is saved in its place", path.display());
+    }
+    note(path, true);
     crate::sources::write_atomically(path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Move a file that could not be made sense of out of the way, so that it is
+/// still there when a new one is saved: `sources.json` becomes
+/// `sources.json.broken`, or `.broken-2` and so on where there is one already.
+/// Returns where it is now.
+pub fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let aside = aside(path, is_there);
+    std::fs::rename(path, &aside)?;
+    Ok(aside)
+}
+
+/// The same, with the file left where it is. One with these `bytes` that was
+/// set aside before will do.
+fn copy_aside(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let the_same = |aside: &Path| std::fs::read(aside).is_ok_and(|kept| kept == bytes);
+    let aside = aside(path, |aside| is_there(aside) && !the_same(aside));
+    if !is_there(&aside) {
+        // The copy is as private as the file is.
+        std::fs::copy(path, &aside)?;
+    }
+    Ok(aside)
+}
+
+/// The first name to set `path` aside under that is not `taken`.
+fn aside(path: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    let named = |ending: &str| {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(ending);
+        path.with_file_name(name)
+    };
+    let mut aside = named(".broken");
+    let mut nth = 2;
+    while taken(&aside) {
+        aside = named(&format!(".broken-{nth}"));
+        nth += 1;
+    }
+    aside
+}
+
+/// Whether anything has this name, also a link that leads nowhere.
+fn is_there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
 }
 
 pub fn save_settings(settings: &Settings) -> Result<()> {
@@ -696,13 +876,10 @@ pub struct LyricsPick {
     pub choice: LyricsChoice,
 }
 
+/// The liked songs and playlists. After an error nothing is saved over the
+/// file, unless it was `Broken` and has been set aside.
 pub fn load_collections() -> Result<Collections> {
-    let path = config_dir()?.join("collections.json");
-    if !path.exists() {
-        return Ok(Collections::default());
-    }
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    load(&config_dir()?.join("collections.json"))
 }
 
 pub fn save_collections(collections: &Collections) -> Result<()> {
@@ -787,13 +964,10 @@ fn sources_file() -> Result<PathBuf> {
     Ok(config_dir()?.join("sources.json"))
 }
 
+/// The sources that were added. After an error nothing is saved over the
+/// file, unless it was `Broken` and has been set aside.
 pub fn load_sources() -> Result<Vec<SourceConfig>> {
-    let path = sources_file()?;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    load(&sources_file()?)
 }
 
 pub fn save_sources(sources: &[SourceConfig]) -> Result<()> {
@@ -882,6 +1056,200 @@ mod tests {
         assert_eq!(s, Settings { theme: ThemeChoice::Dark, ..Settings::default() });
         let round: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(round, s);
+    }
+
+    /// Runs `test` with a settings folder of its own, empty at first.
+    fn in_a_folder(name: &str, test: impl FnOnce(&Path)) {
+        let root = std::env::temp_dir().join(format!("symphh-{name}-{}", std::process::id()));
+        let _held = GIVEN.hold();
+        let _ = std::fs::remove_dir_all(&root);
+        set_dirs(Dirs { config: root.join("config"), data: root.join("data"), cache: root.join("cache") });
+        // Checked before anything is written, so that it is never the user's own.
+        let dir = config_dir().unwrap();
+        assert_eq!(dir, root.join("config"));
+        test(&dir);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The names in a folder, in order.
+    fn names(dir: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<String> = entries.collect();
+        names.sort();
+        names
+    }
+
+    /// Settings with one choice in each group that this version does not know.
+    const PARTLY_ODD: &str = r#"{"theme":"dark","visualizer":"tunnel","scrobble":false,"palette":"blue",
+        "dictionaries_wanted":["sudachi","klingon"],"visual_layout":{"ring":"left","cover":"behind","lyric_lines":5},
+        "playback":{"crossfade":4.0,"repeat":"thrice","seek_step":30,"levelling_preamp":99,
+            "effects":{"preamp":-3.0,"mono":"maybe","eq_on":true,"eq":[1,2,3],"parametric":true,
+                "surround":{"level":"deafening","lfe":true},
+                "bands":[{"shape":"notch","hz":50.0},{"hz":100.0,"gain":2.0}]}}}"#;
+
+    #[test]
+    fn a_choice_this_version_does_not_know_costs_only_itself() {
+        in_a_folder("odd-settings", |dir| {
+            let file = dir.join("settings.json");
+            std::fs::write(&file, PARTLY_ODD).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            let read = load_settings();
+            let mut wanted = Settings {
+                theme: ThemeChoice::Dark,
+                scrobble: false,
+                dictionaries_wanted: vec![Dictionary::Sudachi],
+                visual_layout: VisualLayout { ring: Across::Left, lyric_lines: 5, ..VisualLayout::default() },
+                playback: Playback { crossfade: 4., seek_step: 30, levelling_preamp: 15., ..Playback::default() },
+                ..Settings::default()
+            };
+            let effects = &mut wanted.playback.effects;
+            (effects.preamp, effects.eq_on, effects.parametric, effects.surround.lfe) = (-3., true, true, true);
+            effects.bands = vec![crate::equaliser::Band::peak(100., 2., 1.)];
+            assert_eq!(read, wanted);
+            // The file as it was is kept beside it, once, for as often as it is read.
+            load_settings();
+            assert_eq!(names(dir), ["settings.json", "settings.json.broken"]);
+            assert_eq!(std::fs::read_to_string(dir.join("settings.json.broken")).unwrap(), PARTLY_ODD);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(dir.join("settings.json.broken")).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "it is as private as it was");
+            }
+            // What was read is saved as ever.
+            save_settings(&read).unwrap();
+            assert_eq!(load_settings(), read);
+            assert_eq!(names(dir), ["settings.json", "settings.json.broken"]);
+        });
+    }
+
+    #[test]
+    fn a_file_with_no_settings_in_it_is_set_aside_and_never_an_older_one_lost() {
+        in_a_folder("no-settings", |dir| {
+            assert_eq!(load_settings(), Settings::default());
+            assert_eq!(names(dir), [""; 0], "a missing file is nothing to set aside");
+            let texts: [&[u8]; 6] =
+                [b"", br#"{"theme":"dark","palette":12"#, b"null", b"[]", br#"["dark"]"#, b"{\"theme\":\"\xff\"}"];
+            for text in texts {
+                std::fs::write(dir.join("settings.json"), text).unwrap();
+                assert_eq!(load_settings(), Settings::default(), "{text:?}");
+                assert!(!dir.join("settings.json").exists(), "{text:?}");
+            }
+            let kept: Vec<Vec<u8>> = names(dir).iter().map(|name| std::fs::read(dir.join(name)).unwrap()).collect();
+            assert_eq!(names(dir)[..2], ["settings.json.broken", "settings.json.broken-2"]);
+            assert_eq!(kept, texts);
+            save_settings(&Settings::default()).unwrap();
+        });
+    }
+
+    #[test]
+    fn settings_of_a_later_version_are_read_and_nothing_is_set_aside() {
+        in_a_folder("later-settings", |dir| {
+            let later = r#"{"theme":"dark","future":{"a":1},"playback":{"speed":1.5,"warp":[2],"effects":{"mono":true,"echo":3}}}"#;
+            std::fs::write(dir.join("settings.json"), later).unwrap();
+            let read = load_settings();
+            assert_eq!((read.theme, read.playback.speed, read.playback.effects.mono), (ThemeChoice::Dark, 1.5, true));
+            assert_eq!(names(dir), ["settings.json"]);
+        });
+    }
+
+    #[test]
+    fn nothing_is_saved_over_a_file_that_could_not_be_read() {
+        in_a_folder("unread", |dir| {
+            let files = ["settings.json", "collections.json", "sources.json"].map(|name| dir.join(name));
+            // A folder in its place cannot be read, no more than a file on a failing disk.
+            for file in &files {
+                std::fs::create_dir(file).unwrap();
+            }
+            assert_eq!(load_settings(), Settings::default());
+            assert!(load_collections().is_err() && load_sources().is_err());
+            // It is well again, but what is saved now does not come out of it.
+            for file in &files {
+                std::fs::remove_dir(file).unwrap();
+                std::fs::write(file, "mine").unwrap();
+            }
+            let saved = [save_settings(&Settings::default()), save_collections(&Collections::default()), save_sources(&[])];
+            for (file, saved) in files.iter().zip(saved) {
+                let err = format!("{:#}", saved.expect_err("it is not saved over"));
+                assert!(err.contains(&*file.to_string_lossy()), "{err}");
+                assert_eq!(std::fs::read_to_string(file).unwrap(), "mine");
+            }
+        });
+    }
+
+    #[test]
+    fn a_damaged_list_is_not_saved_over_and_its_contents_are_not_told() {
+        in_a_folder("damaged-lists", |dir| {
+            let odd = r#"[{"id":"a","kind":{"type":"local","path":"/m"},"enabled":"https://me:hush@m.example"}]"#;
+            for text in [odd, "", "[{", "null"] {
+                std::fs::write(dir.join("sources.json"), text).unwrap();
+                let err = format!("{:#}", load_sources().unwrap_err());
+                assert!(!err.contains("hush"), "{err}");
+                assert!(save_sources(&[]).is_err(), "{text:?}");
+                assert_eq!(std::fs::read_to_string(dir.join("sources.json")).unwrap(), text);
+                std::fs::write(dir.join("collections.json"), text).unwrap();
+                assert!(load_collections().is_err(), "{text:?}");
+                assert!(save_collections(&Collections::default()).is_err(), "{text:?}");
+                assert_eq!(std::fs::read_to_string(dir.join("collections.json")).unwrap(), text);
+            }
+            // Out of the way, a new one can be saved.
+            let err = load_sources().unwrap_err();
+            let broken = err.downcast_ref::<Broken>().expect("it says that the file is at fault");
+            assert_eq!(broken.path, dir.join("sources.json"));
+            assert_eq!(set_aside(&broken.path).unwrap(), dir.join("sources.json.broken"));
+            assert_eq!(load_sources().unwrap(), []);
+            let mine = [SourceConfig::new("a".into(), SourceKind::Local { path: "/m".into() })];
+            for _ in 0..2 {
+                save_sources(&mine).unwrap();
+            }
+            assert_eq!(load_sources().unwrap(), mine);
+            // So it can when the app has moved it by its own means.
+            std::fs::rename(dir.join("collections.json"), dir.join("elsewhere")).unwrap();
+            for _ in 0..2 {
+                save_collections(&Collections::default()).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn a_file_set_aside_keeps_its_contents_and_who_may_read_it() {
+        in_a_folder("aside", |dir| {
+            let file = dir.join("sources.json");
+            for (text, ending) in [("one", "broken"), ("two", "broken-2"), ("two", "broken-3")] {
+                std::fs::write(&file, text).unwrap();
+                #[cfg(unix)]
+                std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+                let kept = set_aside(&file).unwrap();
+                assert_eq!(kept, dir.join(format!("sources.json.{ending}")));
+                assert_eq!(std::fs::read_to_string(&kept).unwrap(), text);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
+                }
+            }
+            assert_eq!(std::fs::read_to_string(dir.join("sources.json.broken")).unwrap(), "one");
+            assert!(set_aside(&file).is_err(), "there is none any more");
+        });
+    }
+
+    #[test]
+    fn settings_tell_whether_anything_was_left_out() {
+        for whole in ["{}", r#"{"theme":"dark","future":1}"#, r#"{"interface_size":"big","streaming_format":"ogg"}"#] {
+            let read = settings_from(whole);
+            assert_eq!(read, (serde_json::from_str(whole).unwrap(), false), "{whole}");
+        }
+        let (read, left_out) = settings_from(PARTLY_ODD);
+        assert!(left_out);
+        assert_eq!((read.theme, read.visualizer), (ThemeChoice::Dark, Visualizer::default()));
+        for none in ["", "null", "[]", "7", r#"{"theme":"dark""#] {
+            assert_eq!(settings_from(none), (Settings::default(), true), "{none:?}");
+        }
+        // A number that is none was written as nothing.
+        let (read, left_out) = settings_from(r#"{"theme":"dark","playback":{"speed":null,"crossfade":2,"effects":null}}"#);
+        assert!(left_out);
+        assert_eq!((read.theme, read.playback), (ThemeChoice::Dark, Playback { crossfade: 2., ..Playback::default() }));
     }
 
     #[test]
