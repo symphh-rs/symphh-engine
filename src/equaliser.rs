@@ -174,8 +174,9 @@ impl Biquad {
 
     pub(crate) fn run(&mut self, x: f64) -> f64 {
         // In silence what is kept gets smaller for ever, and numbers next to
-        // nothing are slow to work with.
-        let kept = |z: f64| if z.abs() < 1e-30 { 0. } else { z };
+        // nothing are slow to work with. And what is no number would stay for
+        // the rest of the song.
+        let kept = |z: f64| if z.is_finite() && z.abs() >= 1e-30 { z } else { 0. };
         let y = self.b[0] * x + self.z[0];
         self.z[0] = kept(self.b[1] * x - self.a[0] * y + self.z[1]);
         self.z[1] = kept(self.b[2] * x - self.a[1] * y);
@@ -333,6 +334,22 @@ mod tests {
             filter.run(0.);
         }
         assert_eq!(filter.z, [0.; 2]);
+    }
+
+    #[test]
+    fn a_sample_that_is_no_number_does_not_stay() {
+        let tone = |n: usize| (std::f64::consts::TAU * 440. * n as f64 / 48_000.).sin();
+        for band in [Band::peak(31., 12., 1.41), Band { shape: Shape::HighShelf, hz: 8_000., gain: -6., q: 0.7 }] {
+            for odd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let (mut filter, mut whole) = (Biquad::new(band, 48_000.), Biquad::new(band, 48_000.));
+                for n in 0..96_000 {
+                    let wanted = whole.run(tone(n));
+                    let got = filter.run(if n == 200 { odd } else { tone(n) });
+                    assert!(n == 200 || got.is_finite(), "{odd}: {got} at {n}");
+                    assert!(n < 90_000 || (got - wanted).abs() < 1e-3, "{odd}: {got}, not {wanted}");
+                }
+            }
+        }
     }
 
     #[test]
