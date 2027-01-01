@@ -669,7 +669,13 @@ impl<S: rodio::Source> Stretch<S> {
         if std::mem::take(&mut self.goes_on) {
             self.leave_to_next();
         }
-        !self.block.is_empty()
+        if self.block.is_empty() {
+            // With no frame to hand out its end is told here.
+            self.place = self.at;
+            self.tell();
+            return false;
+        }
+        true
     }
 
     /// Leave what there is to the song that joins this one, which is over with
@@ -720,11 +726,17 @@ impl<S: rodio::Source> Stretch<S> {
 
     /// Hand on the next frame as it is. False at the end.
     fn plain(&mut self) -> bool {
-        let at = self.at as u64;
+        let (at, edge) = (self.at as u64, self.frames(EDGE));
+        // The key was changed too late for this song. The next one comes up
+        // from silence in it, so this one goes down to that.
+        if self.tempo.key() != 0. && !self.raw.read_to(at + edge as u64 + 1) && self.raw.end() == at + edge as u64 {
+            self.last = Some(edge);
+        }
         if !self.raw.read_to(at + 1) {
             return false;
         }
-        self.block.extend((0..self.raw.channels).map(|channel| self.raw.sample(at as i64, channel)));
+        let level = self.last.map_or(1., |_| (self.raw.end() - at - 1) as f32 / edge as f32);
+        self.block.extend((0..self.raw.channels).map(|channel| self.raw.sample(at as i64, channel) * level));
         self.count(self.at + 1.);
         true
     }
@@ -802,7 +814,8 @@ impl<S: rodio::Source> Stretch<S> {
             return self.leave(stretcher, self.at.round() as i64, long);
         }
         let near = long + 2 * shift + BLOCK;
-        let joined = key != 0. && !stretcher.past && Arc::strong_count(&self.tempo.left) > 1;
+        // Not in its first block, which has to be long enough to come up in.
+        let joined = key != 0. && self.at > 0. && !stretcher.past && Arc::strong_count(&self.tempo.left) > 1;
         if !joined && !self.raw.read_to((self.at + near as f64 * stretcher.fastest()).ceil() as u64) {
             // The plain sound comes in so that both would be at the end at once.
             let end = self.raw.end();
@@ -1556,6 +1569,63 @@ mod tests {
         let after = left(&second.by_ref().collect::<Vec<_>>());
         assert!(after.len() > RATE as usize, "it goes on into the next all the same");
         assert!(longest_step(&[again, after].concat()) < 0.05);
+    }
+
+    /// What is heard of a song in parts that join, with the key set to another
+    /// one after so many frames. Each part is to tell that it came to its end.
+    fn in_parts(whole: &SamplesBuffer, parts: &[usize], (speed, key): (f32, f32), change: Option<(usize, f32)>) -> Vec<f32> {
+        let (rate, mut whole) = (whole.sample_rate().get(), whole.clone());
+        let tempos: Vec<_> = parts.iter().map(|_| Arc::new(Tempo::new(rate, 2, speed, key))).collect();
+        let stage = |(n, frames): (usize, &usize)| {
+            let part = buffer(rate, 2, whole.by_ref().take(frames * 2).collect());
+            let stage = Stretch::new(part, tempos[n].clone(), None);
+            if n > 0 { stage.joining(&tempos[n - 1]) } else { stage }
+        };
+        let stages: Vec<_> = parts.iter().enumerate().map(stage).collect();
+        let mut sound = Vec::new();
+        for ((stage, tempo), frames) in stages.into_iter().zip(&tempos).zip(parts) {
+            for sample in stage {
+                sound.push(sample);
+                if let Some((at, key)) = change && sound.len() == at * 2 {
+                    tempos.iter().for_each(|tempo| tempo.set(speed, key));
+                }
+            }
+            let secs = *frames as f64 / rate as f64;
+            assert!((tempo.place().as_secs_f64() - secs).abs() < 1e-4, "{:?} of {secs} in {parts:?}", tempo.place());
+        }
+        left(&sound)
+    }
+
+    #[test]
+    fn many_songs_join_in_another_key_and_each_comes_to_its_end() {
+        let whole = tone(300., RATE, 2, 4.);
+        for parts in [[9_600, 1_500, 30_000, 20_000], [30_000, 25_721, 40_252, 23_329], [5_000, 6_000, 7_000, 8_000]] {
+            for key in [-3., 6.] {
+                let step = longest_step(&in_parts(&whole, &parts, (1., key), None));
+                assert!(step < no_click(RATE), "{parts:?}, {key}: {step}");
+            }
+        }
+    }
+
+    /// It may be over, or nearly, before all of the first block is made.
+    #[test]
+    fn a_very_short_song_that_another_joins_comes_up_without_a_click() {
+        let whole = tone(300., RATE, 2, 2.);
+        for first in (6_000..7_500).step_by(20) {
+            let step = longest_step(&in_parts(&whole, &[first, 20_000], (1.5, -3.), None));
+            assert!(step < no_click(RATE), "{first} frames: {step}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_set_just_before_the_next_song_makes_no_click() {
+        let whole = tone(300., RATE, 2, 2.);
+        // Where the wave is at its highest.
+        let first = 24_040;
+        for before in (150..9_000).step_by(150) {
+            let step = longest_step(&in_parts(&whole, &[first, 24_000], (1., 0.), Some((first - before, 3.))));
+            assert!(step < no_click(RATE), "{before} frames before: {step}");
+        }
     }
 
     /// By then the stretcher has heard what comes after the song.
