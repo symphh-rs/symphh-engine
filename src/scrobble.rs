@@ -102,14 +102,14 @@ impl Listening {
     /// Whether the server, going by what it was told, has the track at
     /// another place than it is at: it was moved by hand, had to wait for more
     /// of itself, or goes at another speed. `still` puts that right.
-    pub fn astray(&self, position: Duration, sounding: bool, now: Instant) -> bool {
+    pub fn astray(&self, position: Duration, sounding: bool, speed: f32, now: Instant) -> bool {
         let Some(told) = self.told else { return false };
         let since = now.saturating_duration_since(told.when);
         if since < TELL_AGAIN {
             return false;
         }
         let there = if told.sounding { told.at + since.mul_f32(told.speed) } else { told.at };
-        sounding != told.sounding || there.abs_diff(position) > ASTRAY
+        sounding != told.sounding || speed != told.speed || there.abs_diff(position) > ASTRAY
     }
 
     pub fn started(&self) -> PlayReport {
@@ -144,10 +144,17 @@ struct Job {
     since: Instant,
 }
 
+/// What the sending thread is handed.
+enum Order {
+    Tell(Job),
+    /// Say so once all before it is told.
+    Done(mpsc::Sender<()>),
+}
+
 /// Sends what servers are to be told, one thing after another in the order
 /// given, away from the main thread: a server that is slow holds nothing up.
 pub struct Reporter {
-    jobs: mpsc::Sender<Job>,
+    orders: mpsc::Sender<Order>,
     speed: Cell<f32>,
 }
 
@@ -163,16 +170,20 @@ impl Reporter {
     }
 
     fn sending_with(send: impl Fn(Job) + Send + 'static) -> Self {
-        let (jobs, waiting) = mpsc::channel::<Job>();
+        let (orders, waiting) = mpsc::channel();
         let sender = std::thread::Builder::new().name("play reports".into()).spawn(move || {
-            for job in waiting {
-                send(job);
+            for order in waiting {
+                match order {
+                    Order::Tell(job) => send(job),
+                    // Whoever asked may have waited long enough.
+                    Order::Done(told) => _ = told.send(()),
+                }
             }
         });
         if let Err(err) = sender {
             log::warn!("servers will not be told what is playing: {err}");
         }
-        Self { jobs, speed: Cell::new(1.) }
+        Self { orders, speed: Cell::new(1.) }
     }
 
     /// The speed songs are played at from now on, 1.0 being their own.
@@ -182,7 +193,16 @@ impl Reporter {
 
     pub fn tell(&self, source: &SourceConfig, locator: &Locator, what: PlayReport, converted: bool) {
         let (source, song, speed) = (source.clone(), locator.clone(), self.speed.get());
-        let _ = self.jobs.send(Job { source, song, what, converted, speed, since: Instant::now() });
+        let _ = self.orders.send(Order::Tell(Job { source, song, what, converted, speed, since: Instant::now() }));
+    }
+
+    /// Wait until all of it is told, but no longer than this: for an app that
+    /// is about to close.
+    pub fn finish(&self, at_most: Duration) {
+        let (done, told) = mpsc::channel();
+        if self.orders.send(Order::Done(done)).is_ok() {
+            let _ = told.recv_timeout(at_most);
+        }
     }
 }
 
@@ -296,6 +316,29 @@ mod tests {
     }
 
     #[test]
+    fn closing_waits_for_the_last_word_but_not_for_ever() {
+        let source: SourceConfig = serde_json::from_value(serde_json::json!({
+            "id": "src", "kind": {"type": "subsonic", "url": "http://music.test", "username": "me"},
+        }))
+        .unwrap();
+        let (sent, arrived) = mpsc::channel();
+        let reporter = Reporter::sending_with(move |job: Job| {
+            std::thread::sleep(Duration::from_millis(if job.what == (PlayReport::Stopped { at: at(2.) }) { 5000 } else { 40 }));
+            let _ = sent.send(job.what);
+        });
+        let tell = |secs: f32| reporter.tell(&source, &Locator::Subsonic("s1".into()), PlayReport::Stopped { at: at(secs) }, false);
+        tell(0.);
+        tell(1.);
+        reporter.finish(Duration::from_secs(4));
+        assert_eq!(arrived.try_iter().count(), 2);
+        // A server that does not answer does not keep the app open.
+        let asked = Instant::now();
+        tell(2.);
+        reporter.finish(Duration::from_millis(60));
+        assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
     fn a_report_that_waited_is_brought_up_to_date() {
         let by = at(0.3);
         assert_eq!(PlayReport::Started { at: at(1.) }.later(by), PlayReport::Started { at: at(1.) + by });
@@ -311,26 +354,25 @@ mod tests {
     fn notices_when_the_server_has_the_track_at_another_place() {
         let start = Instant::now();
         let mut listening = listening(100);
-        assert!(!listening.astray(at(50.), true, start + at(9.)), "it was told nothing");
+        assert!(!listening.astray(at(50.), true, 1., start + at(9.)), "it was told nothing");
         listening.said(true, 1., start);
         // It plays on as the server takes it to.
-        assert!(!listening.astray(at(10.3), true, start + at(10.)));
+        assert!(!listening.astray(at(10.3), true, 1., start + at(10.)));
         // It was moved, or stood still for want of more.
-        assert!(listening.astray(at(40.), true, start + at(10.)));
-        assert!(listening.astray(at(9.), true, start + at(10.)));
-        assert!(listening.astray(at(10.), false, start + at(10.)), "it is silent");
+        assert!(listening.astray(at(40.), true, 1., start + at(10.)));
+        assert!(listening.astray(at(9.), true, 1., start + at(10.)));
+        assert!(listening.astray(at(10.), false, 1., start + at(10.)), "it is silent");
         // Several moves in a row are told once they are done with.
-        assert!(!listening.astray(at(40.), true, start + at(0.9)));
-        // At another speed the two part sooner or later.
-        assert!(!listening.astray(at(1.9), true, start + at(1.5)));
-        assert!(listening.astray(at(3.75), true, start + at(3.)));
+        assert!(!listening.astray(at(40.), true, 1., start + at(0.9)));
+        // At another speed the two would part sooner or later.
+        assert!(listening.astray(at(1.5), true, 1.25, start + at(1.5)));
         listening.moved_to(at(4.));
         listening.said(true, 1.25, start + at(3.));
-        assert!(!listening.astray(at(16.5), true, start + at(13.)));
+        assert!(!listening.astray(at(16.5), true, 1.25, start + at(13.)));
         // What is paused stays where it is.
         listening.said(false, 1.25, start + at(13.));
-        assert!(!listening.astray(at(4.), false, start + at(60.)));
-        assert!(listening.astray(at(30.), false, start + at(60.)));
+        assert!(!listening.astray(at(4.), false, 1.25, start + at(60.)));
+        assert!(listening.astray(at(30.), false, 1.25, start + at(60.)));
     }
 
     #[test]
