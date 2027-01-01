@@ -4399,10 +4399,14 @@ mod tests {
             let loudest = heard.into_iter().chain(system.hear(4_800)).fold(0f32, |most, x| most.max(x));
             assert_eq!(loudest, 0.);
         }
+        // It went on unheard from there until it was paused, for as long as
+        // this computer took for that.
+        let at = player.position().as_secs_f32();
+        assert!(at >= 1., "{at}");
         player.resume();
         player.fade_to(1., 0.01);
         assert!(system.hear(4_800).ends_with(&[0.5, 0.5]));
-        assert_at(&player, 1.1, 0.01);
+        assert_at(&player, at + 0.1, 0.01);
     }
 
     /// Skipped while it was fading for a pause, a song does not come back
