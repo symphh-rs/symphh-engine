@@ -98,6 +98,19 @@ impl std::fmt::Display for Missing {
 
 impl std::error::Error for Missing {}
 
+/// What a server says to a call it does not have, as an older one does not have
+/// the newer ones. Holds what is said about it.
+#[derive(Debug)]
+struct NoSuchCall(String);
+
+impl std::fmt::Display for NoSuchCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoSuchCall {}
+
 /// A format's name in `stream`'s `format` parameter.
 fn asked_as(codec: Codec) -> &'static str {
     match codec {
@@ -152,7 +165,13 @@ impl Client {
             .timeout_recv_body(Some(JSON_BODY_TIME))
             .build()
             .call()
-            .map_err(|e| anyhow!("Could not reach {}: {e}", self.base))?
+            .map_err(|e| {
+                let said = format!("Could not reach {}: {e}", self.base);
+                match e {
+                    ureq::Error::StatusCode(404 | 410 | 501) => anyhow::Error::new(NoSuchCall(said)),
+                    _ => anyhow!(said),
+                }
+            })?
             .body_mut()
             .with_config()
             .limit(64 * 1024 * 1024)
@@ -312,24 +331,34 @@ impl Client {
         Ok(super::incoming(response, super::MAX_SONG_BYTES, ask))
     }
 
-    /// Lyrics as LRC-style text (timed when the server has timings), or `None`.
+    /// Lyrics as LRC-style text (timed when the server has timings), or `None`
+    /// when the server has none. Not to get an answer is an error.
     /// Uses OpenSubsonic's `getLyricsBySongId`; older servers have no lyrics.
     pub fn lyrics(&self, song_id: &str) -> Result<Option<String>> {
-        let Ok(response) = self.get_json("getLyricsBySongId", &[("id", song_id)]) else {
-            return Ok(None);
+        let response = match self.get_json("getLyricsBySongId", &[("id", song_id)]) {
+            Err(err) if err.is::<Missing>() || err.is::<NoSuchCall>() => return Ok(None),
+            answer => answer?,
         };
-        let Some(lyrics) = response.lyrics_list.and_then(|l| l.structured_lyrics.into_iter().next()) else {
+        // A song can have several, in other languages or without times.
+        let mut all = response.lyrics_list.map(|list| list.structured_lyrics).unwrap_or_default();
+        all.retain(|lyrics| !lyrics.line.is_empty());
+        if all.is_empty() {
             return Ok(None);
-        };
+        }
+        let lyrics = all.swap_remove(all.iter().position(StructuredLyrics::timed).unwrap_or(0));
+        let offset = lyrics.offset.as_f64().unwrap_or(0.);
         let text: Vec<String> = lyrics
             .line
             .into_iter()
             .map(|line| match line.start {
-                Some(ms) => format!("[{}:{:05.2}]{}", ms / 60_000, (ms % 60_000) as f32 / 1000., line.value),
+                Some(ms) => {
+                    let ms = (ms as f64 - offset).max(0.) as u64;
+                    format!("[{}:{:05.2}]{}", ms / 60_000, (ms % 60_000) as f32 / 1000., line.value)
+                }
                 None => line.value,
             })
             .collect();
-        Ok((!text.is_empty()).then(|| text.join("\n")))
+        Ok(Some(text.join("\n")))
     }
 
     pub fn cover(&self, cover_id: &str) -> Result<Vec<u8>> {
@@ -369,6 +398,10 @@ struct Envelope {
 struct Response {
     status: String,
     error: Option<ApiError>,
+    /// `true` from every server that has any of the calls OpenSubsonic added.
+    /// Taken as it comes, as all answers are read with this.
+    #[serde(rename = "openSubsonic", default)]
+    open_subsonic: serde_json::Value,
     #[serde(rename = "searchResult3")]
     search_result3: Option<SearchResult>,
     #[serde(rename = "lyricsList")]
@@ -469,8 +502,23 @@ struct LyricsList {
 
 #[derive(Deserialize)]
 struct StructuredLyrics {
+    /// Whether the lines have times. This and the offset are taken as they
+    /// come, as an odd one must not cost a song its lyrics.
+    #[serde(default)]
+    synced: serde_json::Value,
+    /// Milliseconds all times are moved by. OpenSubsonic's description of
+    /// `structuredLyrics` says which way: above 0 the lines come sooner, as
+    /// with the `[offset:...]` of an LRC file.
+    #[serde(default)]
+    offset: serde_json::Value,
     #[serde(default)]
     line: Vec<LyricsLine>,
+}
+
+impl StructuredLyrics {
+    fn timed(&self) -> bool {
+        self.synced != false && self.line.iter().any(|line| line.start.is_some())
+    }
 }
 
 #[derive(Deserialize)]
@@ -611,11 +659,17 @@ fn parse_response(text: &str) -> Result<Response> {
     let response = envelope.response;
     if response.status != "ok" {
         let (code, message) = response.error.map(|e| (e.code, e.message)).unwrap_or((0, String::new()));
+        let said = match message.as_str() {
+            "" => format!("The server refused the request (code {code})."),
+            message => format!("Server error: {message}"),
+        };
         return Err(match code {
             40 | 41 => anyhow!("Wrong username or password."),
             70 => anyhow::Error::new(Missing),
-            _ if message.is_empty() => anyhow!("The server refused the request (code {code})."),
-            _ => anyhow!("Server error: {message}"),
+            // There is no code for a call it does not know: it is "a generic
+            // error" to some, and "server must upgrade" to others.
+            0 | 30 if response.open_subsonic != true => anyhow::Error::new(NoSuchCall(said)),
+            _ => anyhow!(said),
         });
     }
     Ok(response)
@@ -889,6 +943,86 @@ mod tests {
         assert_eq!(client_of(&none.base).biography("ar-1").unwrap(), None);
         let absent = StandIn::start(StandIn::json(r#"{"subsonic-response":{"status":"ok"}}"#));
         assert_eq!(client_of(&absent.base).biography("ar-1").unwrap(), None);
+    }
+
+    #[test]
+    fn lyrics_that_could_not_be_asked_for_are_not_none() {
+        let status = |line: &str| format!("HTTP/1.1 {line}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let error = |open: bool, code: u32| {
+            StandIn::json(&format!(
+                r#"{{"subsonic-response":{{"status":"failed","openSubsonic":{open},"error":{{"code":{code},"message":"no"}}}}}}"#
+            ))
+        };
+        let says = |body: &str| StandIn::json(&format!(r#"{{"subsonic-response":{{"status":"ok"{body}}}}}"#));
+        let cut_short = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 900\r\n\r\n{".to_string();
+        let failures = [
+            status("500 Internal Server Error"),
+            status("502 Bad Gateway"),
+            status("401 Unauthorized"),
+            StandIn::json("<html>"),
+            cut_short,
+            error(true, 40),
+            error(false, 40),
+            error(true, 0),
+        ];
+        for failure in failures {
+            let server = StandIn::start(failure.clone());
+            assert!(client_of(&server.base).lyrics("s1").is_err(), "{failure}");
+        }
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert!(client_of(&format!("http://{silent}")).lyrics("s1").is_err(), "nobody is there");
+        // There are none: no such song, nothing on the list, or a server from before there was the call.
+        let nones = [
+            error(true, 70),
+            error(false, 0),
+            error(false, 30),
+            says(""),
+            says(r#","lyricsList":{}"#),
+            says(r#","lyricsList":{"structuredLyrics":[]}"#),
+            says(r#","lyricsList":{"structuredLyrics":[{"lang":"xxx","synced":false,"line":[]}]}"#),
+            status("404 Not Found"),
+            status("501 Not Implemented"),
+        ];
+        for none in nones {
+            let server = StandIn::start(none.clone());
+            assert_eq!(client_of(&server.base).lyrics("s1").unwrap(), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn only_a_song_without_lyrics_is_remembered_as_one() {
+        let failing = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string();
+        let gone = StandIn::json(r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"no"}}}"#);
+        for (answer, times) in [(failing, 2), (gone, 1)] {
+            let server = StandIn::start(answer);
+            let ask = || client_of(&server.base).lyrics("s1");
+            assert_eq!(crate::sources::tests::asked_twice(ask).0, times == 1);
+            assert_eq!(server.asked_for().len(), times);
+        }
+    }
+
+    #[test]
+    fn timed_lyrics_are_taken_before_others_and_moved_by_their_offset() {
+        let lyrics = |list: &str| {
+            let body = format!(r#"{{"subsonic-response":{{"status":"ok","lyricsList":{{"structuredLyrics":[{list}]}}}}}}"#);
+            client_of(&StandIn::start(StandIn::json(&body)).base).lyrics("s1").unwrap().unwrap()
+        };
+        let plain = r#"{"lang":"eng","synced":false,"line":[{"value":"plain"}]}"#;
+        let timed = |offset: &str| {
+            format!(r#"{{"lang":"eng","synced":true{offset},"line":[{{"start":200,"value":"one"}},{{"start":61500,"value":"two"}}]}}"#)
+        };
+        let as_sent = "[0:00.20]one\n[1:01.50]two";
+        assert_eq!(lyrics(&format!("{plain},{}", timed(""))), as_sent);
+        assert_eq!(lyrics(&format!("{},{plain}", timed(r#","offset":0"#))), as_sent);
+        assert_eq!(lyrics(plain), "plain", "untimed ones are better than none");
+        let other = r#"{"lang":"deu","synced":false,"line":[{"value":"other"}]}"#;
+        assert_eq!(lyrics(&format!("{plain},{other}")), "plain", "the first of equals");
+        // Above nought the lines come sooner, though not before the song starts.
+        assert_eq!(lyrics(&timed(r#","offset":500"#)), "[0:00.00]one\n[1:01.00]two");
+        assert_eq!(lyrics(&timed(r#","offset":-500"#)), "[0:00.70]one\n[1:02.00]two");
+        for odd in ["null", "\"soon\"", "[]"] {
+            assert_eq!(lyrics(&timed(&format!(r#","offset":{odd}"#))), as_sent, "{odd}");
+        }
     }
 
     #[test]

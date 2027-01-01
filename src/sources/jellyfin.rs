@@ -86,13 +86,20 @@ impl Client {
     }
 
     fn get(&self, path_and_query: &str, limit: u64) -> Result<Vec<u8>> {
-        let mut response = self
-            .agent
-            .get(&format!("{}{path_and_query}", self.base))
-            .header("Authorization", &self.auth)
-            .call()
-            .map_err(|e| describe(&self.base, e))?;
-        super::read_whole(response.body_mut(), limit).map_err(|e| anyhow!("Download from {} failed: {e}", self.base))
+        self.get_if_there(path_and_query, limit)?.ok_or_else(|| describe(&self.base, ureq::Error::StatusCode(404)))
+    }
+
+    /// The same, or `None` when the server answers that there is no such thing.
+    fn get_if_there(&self, path_and_query: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+        let asked =
+            self.agent.get(&format!("{}{path_and_query}", self.base)).header("Authorization", &self.auth).call();
+        let mut response = match asked {
+            Err(ureq::Error::StatusCode(404)) => return Ok(None),
+            asked => asked.map_err(|e| describe(&self.base, e))?,
+        };
+        let bytes = super::read_whole(response.body_mut(), limit)
+            .map_err(|e| anyhow!("Download from {} failed: {e}", self.base))?;
+        Ok(Some(bytes))
     }
 
     pub fn all_tracks(&self, source_id: &str) -> Result<Vec<Track>> {
@@ -197,13 +204,16 @@ impl Client {
         Ok(super::incoming(ask(None)?, super::MAX_SONG_BYTES, ask))
     }
 
-    /// Lyrics as LRC-style text (timed when the server has timings), or `None`.
+    /// Lyrics as LRC-style text (timed when the server has timings), or `None`
+    /// when the server has none. Not to get an answer is an error.
     pub fn lyrics(&self, item_id: &str) -> Result<Option<String>> {
-        // The server answers 404 when a track has no lyrics.
-        let Ok(bytes) = self.get(&format!("/Audio/{}/Lyrics", encode(item_id)), 8 * 1024 * 1024) else {
+        // The server answers 404 when a track has no lyrics, and so does one
+        // from before there was the call.
+        let Some(bytes) = self.get_if_there(&format!("/Audio/{}/Lyrics", encode(item_id)), 8 * 1024 * 1024)? else {
             return Ok(None);
         };
-        let Ok(page) = serde_json::from_slice::<LyricsPage>(&bytes) else { return Ok(None) };
+        let page: LyricsPage = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow!("The server did not answer like a Jellyfin server. Check the address."))?;
         let text: Vec<String> = page
             .lyrics
             .into_iter()
@@ -454,6 +464,35 @@ mod tests {
         assert_eq!(server.asked_for(), ["GET /Users/u1/Items/it-1 HTTP/1.1"]);
         let none = StandIn::start(StandIn::json(r#"{"Id":"it-1","Name":"Ado"}"#));
         assert_eq!(client_of(&none.base).biography("it-1").unwrap(), None);
+    }
+
+    #[test]
+    fn lyrics_that_could_not_be_asked_for_are_not_none() {
+        let status = |line: &str| format!("HTTP/1.1 {line}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        for failure in [status("500 Internal Server Error"), status("401 Unauthorized"), StandIn::json("<html>")] {
+            let server = StandIn::start(failure.clone());
+            assert!(client_of(&server.base).lyrics("i1").is_err(), "{failure}");
+        }
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert!(client_of(&format!("http://{silent}")).lyrics("i1").is_err(), "nobody is there");
+        for none in [status("404 Not Found"), StandIn::json(r#"{"Metadata":{},"Lyrics":[]}"#)] {
+            let server = StandIn::start(none.clone());
+            assert_eq!(client_of(&server.base).lyrics("i1").unwrap(), None, "{none}");
+        }
+        let server = StandIn::start(StandIn::json(r#"{"Lyrics":[{"Text":"one","Start":15000000},{"Text":"two"}]}"#));
+        assert_eq!(client_of(&server.base).lyrics("i 1").unwrap().as_deref(), Some("[0:01.50]one\ntwo"));
+        assert_eq!(server.asked_for(), ["GET /Audio/i%201/Lyrics HTTP/1.1"]);
+    }
+
+    #[test]
+    fn only_a_song_without_lyrics_is_remembered_as_one() {
+        for (status, times) in [("503 Service Unavailable", 2), ("404 Not Found", 1)] {
+            let server =
+                StandIn::start(format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"));
+            let ask = || client_of(&server.base).lyrics("i1");
+            assert_eq!(crate::sources::tests::asked_twice(ask).0, times == 1);
+            assert_eq!(server.asked_for().len(), times, "{status}");
+        }
     }
 
     #[test]

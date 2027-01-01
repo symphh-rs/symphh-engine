@@ -517,9 +517,11 @@ pub struct LyricLine {
 }
 
 /// Parse lyrics text: LRC (`[mm:ss.xx]line`, possibly several stamps per line)
-/// or plain text. LRC metadata tags like `[ar:...]` are dropped.
+/// or plain text. LRC metadata tags like `[ar:...]` and the times of single
+/// words are dropped, and `[offset:...]` moves every line.
 pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
+    let mut offset = 0;
     for raw in text.lines() {
         let mut rest = raw.trim();
         let mut stamps = Vec::new();
@@ -528,7 +530,10 @@ pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
             let tag = &rest[1..=end];
             match parse_stamp(tag) {
                 Some(at) => stamps.push(at),
-                None if tag.contains(':') && stamps.is_empty() => metadata = true,
+                None if tag.contains(':') && stamps.is_empty() => {
+                    metadata = true;
+                    offset = parse_offset(tag).unwrap_or(offset);
+                }
                 None => break,
             }
             rest = rest[end + 2..].trim_start();
@@ -536,7 +541,7 @@ pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
         if metadata && stamps.is_empty() {
             continue;
         }
-        let text = rest.trim().to_string();
+        let text = without_word_times(rest.trim());
         if stamps.is_empty() {
             lines.push(LyricLine { at: None, text });
         } else {
@@ -546,6 +551,10 @@ pub fn parse_lyrics(text: &str) -> Vec<LyricLine> {
     if lines.iter().any(|l| l.at.is_some()) {
         lines.retain(|l| l.at.is_some());
         lines.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+        // Only now, as lines that would come before the song all come at its start.
+        for at in lines.iter_mut().filter_map(|line| line.at.as_mut()) {
+            *at = (*at - offset as f32 / 1000.).max(0.);
+        }
     }
     // Trim blank lines at both ends.
     while lines.last().is_some_and(|l| l.text.is_empty()) {
@@ -586,6 +595,35 @@ fn parse_stamp(tag: &str) -> Option<f32> {
         total = total * 60. + value;
     }
     Some(total)
+}
+
+/// The milliseconds of a tag that is an `offset:`. Above 0 the lines come
+/// sooner. One that is no whole number moves nothing.
+fn parse_offset(tag: &str) -> Option<i64> {
+    let (name, ms) = tag.split_once(':')?;
+    name.trim().eq_ignore_ascii_case("offset").then(|| ms.trim().parse().unwrap_or(0))
+}
+
+/// A line without the times some files have for each word: `<00:12.00>Hello
+/// <00:12.50>world`. Anything else in such brackets is part of the text.
+fn without_word_times(line: &str) -> String {
+    let mut text = String::new();
+    let mut rest = line;
+    while let Some(start) = rest.find('<') {
+        text.push_str(&rest[..start]);
+        rest = &rest[start + 1..];
+        match rest.split_once('>') {
+            Some((tag, after)) if parse_stamp(tag).is_some() => {
+                // Between two words there may be a space on either side of it.
+                let spaced = text.is_empty() || text.ends_with(char::is_whitespace);
+                rest = if spaced { after.trim_start() } else { after };
+            }
+            _ => text.push('<'),
+        }
+    }
+    text.push_str(rest);
+    text.truncate(text.trim_end().len());
+    text
 }
 
 /// Match an English version of some lyrics to the original, line by line.
@@ -1149,6 +1187,45 @@ mod tests {
         assert_eq!(got, [(None, "Line one"), (None, ""), (None, "[Chorus]"), (None, "Line two")]);
         assert_eq!(current_lyric(&plain, 10.), None);
         assert!(parse_lyrics("").is_empty());
+    }
+
+    /// Lyrics as they are parsed, to compare with.
+    fn parsed(text: &str) -> Vec<(Option<f32>, String)> {
+        parse_lyrics(text).into_iter().map(|line| (line.at, line.text)).collect()
+    }
+
+    #[test]
+    fn an_offset_moves_every_line() {
+        let at = |text: &str| parsed(text).into_iter().map(|(at, _)| at.unwrap()).collect::<Vec<_>>();
+        // Above nought the lines come sooner, wherever the tag stands.
+        assert_eq!(at("[offset:+500]\n[00:02.00]one\n[00:04.50]two"), [1.5, 4.]);
+        assert_eq!(at("[00:02.00]one\n[00:04.50]two\n[Offset: 500 ]"), [1.5, 4.]);
+        assert_eq!(at("[offset:-1500]\n[00:02.00]one"), [3.5]);
+        // Never before the song starts, and still in their order.
+        let early = parsed("[offset:3000]\n[00:02.50][00:09.00]two\n[00:01.00]one");
+        assert_eq!(early, [(Some(0.), "one".into()), (Some(0.), "two".into()), (Some(6.), "two".into())]);
+        // One that is no number moves nothing.
+        for odd in ["", "soon", "+", "1e", "5,5", "nan"] {
+            assert_eq!(at(&format!("[offset:{odd}]\n[00:02.00]one")), [2.], "{odd:?}");
+        }
+        // Lines without times have nothing to move.
+        assert_eq!(parsed("[offset:500]\none"), [(None, "one".into())]);
+    }
+
+    #[test]
+    fn the_times_of_single_words_do_not_show() {
+        let line = |text: &str| parsed(&format!("[00:12.00]{text}")).remove(0).1;
+        assert_eq!(line("<00:12.00>Hello <00:12.50>wor<00:12.70>ld<00:13.00>"), "Hello world");
+        assert_eq!(line(" <00:12.00> When <00:12.16> the <00:12.82> truth"), "When the truth");
+        assert_eq!(line("<00:12.00>\u{6b4c}<00:12.50>\u{3046}"), "\u{6b4c}\u{3046}");
+        // Only what is a time goes.
+        for kept in ["I <3 you", "<laughs> no", "a < b > c", "<3 <3", "<note: loud>", "<"] {
+            assert_eq!(line(kept), kept);
+        }
+        assert_eq!(line("I <3 <00:12.50>you"), "I <3 you");
+        // In lyrics without times for their lines too.
+        assert_eq!(parsed("<00:12.00>Hello <00:12.50>world"), [(None, "Hello world".into())]);
+        assert_eq!(words("[00:12.00]<00:12.00>Hello <00:12.50>world"), "Hello world");
     }
 
     #[test]

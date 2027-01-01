@@ -320,8 +320,9 @@ fn lyrics_cache(track: &Track, kind: &str) -> Result<PathBuf> {
 const NO_LYRICS_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// File extension marking such an answer. Change it when the lookup gets
-/// better at finding songs, so that earlier misses are asked again.
-const NO_LYRICS_MARK: &str = "none3";
+/// better at finding songs, so that earlier misses are asked again. Before
+/// this one, a server that could not be reached was marked so too.
+const NO_LYRICS_MARK: &str = "none4";
 
 /// Where the lyrics being shown came from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -423,7 +424,10 @@ fn online_lyrics(track: &Track, look_up: impl Fn() -> Result<Option<String>>) ->
     Ok(text)
 }
 
-/// Lyrics for a track, or `None` if there are none.
+/// Lyrics for a track, or `None` if there are none. When they could not be
+/// asked for and nothing was found elsewhere, that is an error: say that the
+/// lyrics could not be loaded, and ask again the next time. Only a real
+/// "there are none" is remembered, for a day.
 ///
 /// A track can have lyrics in two places: its own (in the file, or from its
 /// server) and online (LRCLIB, asked only with `online`, or when the user
@@ -440,34 +444,49 @@ pub fn lyrics(
     online: bool,
     choice: crate::config::LyricsChoice,
 ) -> Result<Option<FoundLyrics>> {
-    use crate::config::LyricsChoice;
     let provided = match (&source.kind, &track.locator) {
-        (SourceKind::Local { .. }, Locator::File(path)) => local::lyrics(path),
+        (SourceKind::Local { .. }, Locator::File(path)) => Ok(local::lyrics(path)),
         (SourceKind::Subsonic { url, username }, Locator::Subsonic(id)) => {
-            remembered(track, "own", || subsonic::Client::for_source(&source.id, url, username)?.lyrics(id))?
+            remembered(track, "own", || subsonic::Client::for_source(&source.id, url, username)?.lyrics(id))
         }
         (SourceKind::Jellyfin { url, user_id, .. }, Locator::Jellyfin(id)) => {
-            remembered(track, "own", || jellyfin::Client::for_source(&source.id, url, user_id)?.lyrics(id))?
+            remembered(track, "own", || jellyfin::Client::for_source(&source.id, url, user_id)?.lyrics(id))
         }
-        _ => None,
+        _ => Ok(None),
+    };
+    let look_up = || lrclib::lyrics(&track.title, &track.artist, &track.album, track.secs);
+    either_lyrics(provided, || online_lyrics(track, look_up), online, choice)
+}
+
+/// Which of a track's own lyrics and the ones `from_online` to show, or why
+/// there are none to show.
+fn either_lyrics(
+    provided: Result<Option<String>>,
+    from_online: impl Fn() -> Result<Option<String>>,
+    online: bool,
+    choice: crate::config::LyricsChoice,
+) -> Result<Option<FoundLyrics>> {
+    use crate::config::LyricsChoice;
+    // Its server not answering is no reason not to look online.
+    let (provided, failure) = match provided {
+        Ok(provided) => (provided, None),
+        Err(err) => (None, Some(err)),
     };
     // Its own lyrics are shown as they are, even timed to a longer version of
     // it: the listener can fit those to the song, which words alone do not allow.
     let has_own = provided.is_some();
-    let from_online = || {
-        let look_up = || lrclib::lyrics(&track.title, &track.artist, &track.album, track.secs);
-        match online_lyrics(track, look_up) {
-            // Being offline is no reason to hide the lyrics the track has.
-            Err(err) if has_own => {
-                log::warn!("online lyrics: {err:#}");
-                Ok(None)
-            }
-            found => found,
+    let from_online = || match from_online() {
+        // Being offline is no reason to hide the lyrics the track has, and
+        // when both fail it is its own that are missed.
+        Err(err) if has_own || failure.is_some() => {
+            log::warn!("online lyrics: {err:#}");
+            Ok(None)
         }
+        found => found,
     };
     let own = |text: String| FoundLyrics { text, origin: LyricsOrigin::Provided, other: true };
     let fetched = |text: String, other: bool| FoundLyrics { text, origin: LyricsOrigin::Online, other };
-    Ok(match choice {
+    let found = match choice {
         LyricsChoice::Provided if has_own => provided.map(own),
         // Asking for the online ones by hand works even with automatic lookups off.
         LyricsChoice::Online => match from_online()? {
@@ -481,7 +500,16 @@ pub fn lyrics(
             (_, Some(theirs)) => Some(fetched(theirs, has_own)),
             (mine, None) => mine.map(own),
         },
-    })
+    };
+    match (found, failure) {
+        (None, Some(err)) => Err(err),
+        (found, failure) => {
+            if let Some(err) = failure {
+                log::warn!("a track's own lyrics: {err:#}");
+            }
+            Ok(found)
+        }
+    }
 }
 
 /// Whether lyrics text carries a time for its lines.
@@ -1544,7 +1572,7 @@ impl StandIn {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Everyone who is told what asks them something. The desktop program was
@@ -1627,6 +1655,53 @@ mod tests {
         forget_missing_lyrics(&track);
         assert_eq!(ask(None).as_deref(), Some("made up"));
         std::fs::remove_file(lyrics_cache(&track, "online").unwrap()).unwrap();
+    }
+
+    /// A song's own lyrics looked for with `ask`, and then once more, with a
+    /// cache of its own. Tells whether there was an answer each time.
+    pub(crate) fn asked_twice(ask: impl Fn() -> Result<Option<String>>) -> (bool, bool) {
+        let root = std::env::temp_dir().join(format!("symphh-asked-twice-{}", std::process::id()));
+        let _held = crate::config::GIVEN.hold();
+        let _ = std::fs::remove_dir_all(&root);
+        crate::config::set_dirs(crate::config::Dirs {
+            config: root.join("config"),
+            data: root.join("data"),
+            cache: root.join("cache"),
+        });
+        let track = short_track("asked-twice", serde_json::json!({"Subsonic": "1"}));
+        let answers = [(); 2].map(|()| remembered(&track, "own", &ask).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+        answers.into()
+    }
+
+    #[test]
+    fn a_failure_is_told_only_when_there_are_no_lyrics_from_elsewhere() {
+        use crate::config::LyricsChoice::{Auto, Online, Provided};
+        let failing = |why: &'static str| move || -> Result<Option<String>> { Err(anyhow!(why)) };
+        let some = |text: &'static str| move || -> Result<Option<String>> { Ok(Some(text.to_string())) };
+        let none = || -> Result<Option<String>> { Ok(None) };
+        let text = |found: Result<Option<FoundLyrics>>| found.unwrap().map(|found| (found.text, found.origin));
+        let why = |found: Result<Option<FoundLyrics>>| found.err().expect("a failure").to_string();
+        for choice in [Auto, Provided, Online] {
+            let found = either_lyrics(failing("server")(), some("theirs"), true, choice);
+            assert_eq!(text(found), Some(("theirs".into(), LyricsOrigin::Online)), "{choice:?}");
+            assert_eq!(why(either_lyrics(failing("server")(), none, true, choice)), "server", "{choice:?}");
+            assert_eq!(why(either_lyrics(failing("server")(), failing("lrclib"), true, choice)), "server", "{choice:?}");
+            // The server has none, and online could not be asked.
+            assert_eq!(why(either_lyrics(none(), failing("lrclib"), true, choice)), "lrclib", "{choice:?}");
+            assert_eq!(text(either_lyrics(none(), none, true, choice)), None, "{choice:?}");
+            // What the track has is shown, whatever became of the rest.
+            let found = either_lyrics(some("mine")(), failing("lrclib"), true, choice);
+            assert_eq!(text(found), Some(("mine".into(), LyricsOrigin::Provided)), "{choice:?}");
+        }
+        // Nobody is asked online when that is off.
+        let asked = std::cell::Cell::new(false);
+        let look = || {
+            asked.set(true);
+            Ok(Some("theirs".to_string()))
+        };
+        assert_eq!(why(either_lyrics(failing("server")(), look, false, Auto)), "server");
+        assert!(!asked.get());
     }
 
     /// Timed to a song of over four minutes.
