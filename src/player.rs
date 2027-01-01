@@ -633,12 +633,20 @@ impl Jump {
 struct Leap<S> {
     source: S,
     jump: Arc<Jump>,
+    /// Tells whether silence was given in place of the song since the jump.
+    wait: Option<Arc<Wait>>,
+    /// Nothing was to be heard in the last frame.
+    silent: bool,
     /// The level of the current frame, and how much of that has been given.
     level: f32,
     given: u16,
 }
 
 impl<S: rodio::Source> Leap<S> {
+    fn waited(&self) -> bool {
+        self.wait.as_ref().is_some_and(|wait| !wait.silent().is_zero())
+    }
+
     /// Go one frame on, or to the place asked for where the sound is down.
     fn step(&mut self) {
         let to = self.jump.to();
@@ -657,6 +665,8 @@ impl<S: rodio::Source> Leap<S> {
                 0.
             }
             Some(_) => (self.level - step(seconds.min(JUMP_DOWN))).max(0.),
+            // Where the place has yet to arrive, it comes up with the first sound from there.
+            None if self.level == 0. && self.silent && self.waited() => 0.,
             None => (self.level + step(seconds)).min(1.),
         };
     }
@@ -678,6 +688,8 @@ impl<S: rodio::Source> Iterator for Leap<S> {
             self.step();
             sample = self.source.next();
         }
+        // What a stretcher or a filter makes of silence can be a little more than none.
+        self.silent = sample.is_some_and(|sample| sample.abs() < 1e-5) && (self.silent || self.given == 0);
         self.given = (self.given + 1) % channels;
         sample.map(|sample| sample * self.level)
     }
@@ -1522,10 +1534,10 @@ impl Player {
         let resampled = Resample::new(processed, rate, self.shared.clone(), layout.clone());
         let channels = rodio::ChannelCount::new(channels).unwrap_or(rodio::ChannelCount::MIN);
         let fitted = Fit::new(resampled, channels, self.shared.clone());
-        let stretched = Stretch::new(fitted, tempo, audio.wait);
+        let stretched = Stretch::new(fitted, tempo, audio.wait.clone());
         let limited = Limit::new(stretched, held.clone());
         let Deck { fade, dip, volume, .. } = &self.decks[deck];
-        let leaping = Leap { source: limited, jump, level: 1., given: 0 };
+        let leaping = Leap { source: limited, jump, wait: audio.wait, silent: false, level: 1., given: 0 };
         let faded = Faded { ends: true, ..Faded::new(leaping, fade.clone()) };
         let copied = Tap {
             source: Faded::new(faded, dip.clone()),
@@ -4315,6 +4327,42 @@ mod tests {
         assert!(out.iter().all(|x| *x >= 0.) && out.ends_with(&[0.15, 0.15]), "{:?}", out.last());
         assert_eq!(player.loaded(), 2, "the next one is still to come");
         assert_at(&player, 2.18, 0.01);
+    }
+
+    #[test]
+    fn a_soft_jump_to_what_has_yet_to_arrive_comes_up_once_it_is_there() {
+        use crate::sources::arriving::{Incoming, tests::{fed, plain}};
+        // Ten seconds at one level, of which the first three are here.
+        let mut bytes = wav();
+        let sound = 16_384i16.to_le_bytes().repeat(480_000);
+        bytes.truncate(40);
+        bytes[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&96_000u32.to_le_bytes());
+        bytes.extend((sound.len() as u32).to_le_bytes());
+        bytes[4..8].copy_from_slice(&(36 + sound.len() as u32).to_le_bytes());
+        bytes.extend(sound);
+        let (server, body) = fed();
+        let incoming = Incoming { body, length: None, part: None };
+        let song = Arriving::start(bytes[..44 + 288_000].to_vec(), incoming, None, 1 << 30, plain(), None).unwrap();
+        let (system, player) = half_a_second_in((0., 0.1), Audio::arriving(&song).unwrap());
+        player.seek(Duration::from_secs(6)).unwrap();
+        // Longer than it takes to come up.
+        let mut out = system.hear(48_000);
+        assert!(player.waiting() && out.ends_with(&[0., 0.]));
+        server.send(Some(bytes[44 + 288_000..].to_vec())).unwrap();
+        for _ in 0..5_000 {
+            if !player.waiting() {
+                break;
+            }
+            out.extend(system.hear(48));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        out.extend(system.hear(14_400));
+        let left = side(&out, 0);
+        assert!((left[left.len() - 1] - 0.5).abs() < 0.001, "{:?}", left.last());
+        let step = left.windows(2).fold(0f32, |most, pair| most.max((pair[1] - pair[0]).abs()));
+        assert!(step < 0.001, "it begins with a step of {step}");
+        assert_at(&player, 6.3, 0.03);
     }
 
     /// The jump and the fade of a pause or a skip do not undo each other.
