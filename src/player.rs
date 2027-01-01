@@ -236,13 +236,12 @@ impl Fade {
         self.start.store(when, Ordering::Relaxed);
     }
 
-    /// How long the deck is to be silent from now on, if that was said anew.
+    /// Until when the deck is to be silent, if that was said anew.
     fn news(&self) -> Option<Duration> {
         if self.start.load(Ordering::Relaxed) == NO_NEWS {
             return None;
         }
-        let start = Duration::from_micros(self.start.swap(NO_NEWS, Ordering::Relaxed));
-        Some(start.saturating_sub(self.pace.now()))
+        Some(Duration::from_micros(self.start.swap(NO_NEWS, Ordering::Relaxed)))
     }
 
     fn set(&self, target: f32, seconds: f32) {
@@ -447,22 +446,27 @@ struct Faded<S> {
     /// How much of the current frame has been given. A seek leaves it as it
     /// is: what comes next is for the channel whose turn it is.
     given: u16,
-    /// How many frames of silence come before the source is read on. The
-    /// output plays what it reads one after the other, so counted in frames
-    /// the sound begins at its moment, however much is read at a time.
-    silent: u64,
+    /// The source is read on once what is read is played at this moment, and
+    /// there is silence before. It is held against the output's pace with each
+    /// frame, as one just opened has yet to find it.
+    until: Option<Duration>,
 }
 
 impl<S: rodio::Source> Faded<S> {
     fn new(source: S, fade: Arc<Fade>, start_level: f32) -> Self {
-        Self { source, fade, level: start_level, given: 0, silent: 0 }
+        Self { source, fade, level: start_level, given: 0, until: None }
     }
 
-    fn wait(&mut self, silence: Duration) {
-        self.silent = (silence.as_secs_f64() * self.source.sample_rate().get() as f64).round() as u64;
-        if self.silent > 0 {
-            self.level = 0.;
+    /// Whether it is silent for now. Asked at the beginning of a frame.
+    fn waits(&mut self) -> bool {
+        if let Some(start) = self.fade.news() {
+            self.until = Some(start);
+            if start > self.fade.pace.now() {
+                self.level = 0.;
+            }
         }
+        self.until = self.until.filter(|until| *until > self.fade.pace.now());
+        self.until.is_some()
     }
 
     /// Move the level towards its target at the deck's pace, by one frame.
@@ -482,18 +486,12 @@ impl<S: rodio::Source> Iterator for Faded<S> {
     fn next(&mut self) -> Option<Self::Item> {
         // Asked first: with a frame's last sample the source may already tell of the next.
         let channels = self.source.channels().get();
-        if self.given == 0 && let Some(silence) = self.fade.news() {
-            self.wait(silence);
-        }
-        let waits = self.silent > 0;
+        let waits = if self.given == 0 { self.waits() } else { self.until.is_some() };
         let sample = if waits { 0. } else { self.source.next()? };
         if self.given == 0 && !waits {
             self.step();
         }
         self.given = (self.given + 1) % channels;
-        if waits && self.given == 0 {
-            self.silent -= 1;
-        }
         Some(sample * self.level)
     }
 }
@@ -3102,6 +3100,23 @@ mod tests {
         system.hear(4_800);
         player.resume_at(Instant::now() - Duration::from_secs(1));
         assert!(silence(&system.hear(4_800)) < 0.01);
+    }
+
+    #[test]
+    fn a_start_keeps_to_its_moment_while_the_output_finds_its_pace() {
+        let system = System::default();
+        let player = system.player();
+        player.load(audio(48_000, 2, noise(2, 48_000 * 4)), 0.);
+        let began = Instant::now();
+        player.resume_at(began + Duration::from_millis(400));
+        // Just opened, it reads a fifth of a second to begin with, and only
+        // starts to play that a tenth of a second later.
+        let mut heard = system.hear(9_600);
+        std::thread::sleep(Duration::from_millis(300).saturating_sub(began.elapsed()));
+        heard.extend(system.hear(9_600));
+        // So the second lot is played from 0.3 s on, and the sound begins in it.
+        let silent = silence(&heard);
+        assert!((silent - 0.3).abs() < 0.02, "{silent}");
     }
 
     #[test]
