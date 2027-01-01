@@ -97,6 +97,8 @@ impl Along {
 
     pub fn pause_here(&mut self, paused: bool) {
         self.paused_here = paused;
+        // Whoever presses Play wants it tried now.
+        self.tried = None;
     }
 
     /// Take in who listens to what now. Somebody with two players is followed
@@ -106,10 +108,14 @@ impl Along {
             .iter()
             .filter(|other| other.source_id == self.theirs.source_id && other.user == self.theirs.user)
             .max_by_key(|other| (!other.paused, other.player == self.theirs.player));
-        if let Some(found) = found {
-            self.theirs = found.clone();
-            self.unjudged = true;
+        let Some(found) = found else { return };
+        // They jumped: what the sound here did last has nothing to do with it.
+        let both_play = !found.paused && !self.theirs.paused && found.track.key() == self.theirs.track.key();
+        if both_play && self.place(found.seen).abs_diff(found.at) > MOVED + found.unsure + self.theirs.unsure {
+            self.moved = None;
         }
+        self.theirs = found.clone();
+        self.unjudged = true;
     }
 
     /// How far into their song they are by now.
@@ -136,13 +142,13 @@ impl Along {
         }
         let sounds = matches!(here.sound, Sound::Playing | Sound::Coming);
         if self.paused_here {
-            return if sounds { Step::Pause } else { Step::Keep };
+            return self.pause(sounds);
         }
         if here.song.as_ref() != Some(&self.theirs.track.key()) {
             return if self.theirs.paused { Step::Show } else { self.start(now) };
         }
         if self.theirs.paused {
-            return if sounds { Step::Pause } else { Step::Keep };
+            return self.pause(sounds);
         }
         let place = self.place(now);
         match here.sound {
@@ -156,6 +162,15 @@ impl Along {
             }
             Sound::Playing => self.judge(place, here.at, now),
         }
+    }
+
+    fn pause(&mut self, sounds: bool) -> Step {
+        if !sounds {
+            return Step::Keep;
+        }
+        // A song that was still on its way did not fail: it was called off.
+        self.tried = None;
+        Step::Pause
     }
 
     fn start(&mut self, now: Instant) -> Step {
@@ -307,6 +322,20 @@ mod tests {
     }
 
     #[test]
+    fn several_jumps_in_a_row_are_followed_at_once() {
+        let start = Instant::now();
+        let mut along = Along::with(sam("a", 30., start));
+        along.hear(&[sam("a", 36., start + at(1.))]);
+        assert_eq!(along.step(&here("a", 31., Sound::Playing), start + at(1.)), Step::Seek(at(36.)));
+        // They have moved on again. The sound here is still settling, but it
+        // is not what is astray.
+        along.hear(&[sam("a", 52., start + at(2.))]);
+        assert_eq!(along.step(&here("a", 37., Sound::Playing), start + at(2.)), Step::Seek(at(52.)));
+        along.hear(&[sam("a", 53., start + at(3.))]);
+        assert_eq!(along.step(&here("a", 50., Sound::Playing), start + at(3.)), Step::Keep);
+    }
+
+    #[test]
     fn a_small_distance_is_closed_once_it_is_seen_twice() {
         let start = Instant::now();
         let mut along = Along::with(sam("a", 30., start));
@@ -372,6 +401,27 @@ mod tests {
         // Their next song has its own chance.
         along.hear(&[sam("b", 0., start + at(60.))]);
         assert_eq!(along.step(&here("a", 0., Sound::Nothing), start + at(60.)), Step::Start);
+    }
+
+    #[test]
+    fn a_pause_before_the_song_sounds_is_no_failed_try() {
+        let start = Instant::now();
+        let mut along = Along::with(sam("a", 0., start));
+        for second in 0..5 {
+            let now = start + at(second as f32);
+            along.hear(&[sam("a", second as f32, now)]);
+            assert_eq!(along.step(&here("a", 0., Sound::Nothing), now), Step::Start);
+            along.hear(&[Listener { paused: true, ..sam("a", second as f32, now) }]);
+            assert_eq!(along.step(&here("a", 0., Sound::Coming), now), Step::Pause);
+        }
+        // Nor is one made here.
+        along.hear(&[sam("a", 5., start + at(5.))]);
+        for second in 5..9 {
+            let now = start + at(second as f32);
+            assert_eq!(along.step(&here("a", 0., Sound::Nothing), now), Step::Start);
+            along.pause_here(true);
+            along.pause_here(false);
+        }
     }
 
     #[test]
