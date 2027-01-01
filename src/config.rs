@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::dictionary::Dictionary;
 use crate::given::Given;
+use crate::history::History;
 use crate::library::{LyricsTiming, Track};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -728,6 +729,21 @@ fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
     })
 }
 
+/// The same for a file the app can begin without: one that cannot be read is
+/// an empty one, and is not saved over. A damaged one is set aside at once.
+fn load_or_begin<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
+    let Ok(dir) = config_dir() else { return T::default() };
+    let path = dir.join(name);
+    load(&path).unwrap_or_else(|err| {
+        match err.is::<Broken>().then(|| set_aside(&path)) {
+            Some(Ok(kept)) => log::warn!("{err:#}; it is kept as {}", kept.display()),
+            Some(Err(why)) => log::warn!("{err:#}, and could not be set aside: {why}"),
+            None => log::warn!("{err:#}"),
+        }
+        T::default()
+    })
+}
+
 /// Write a file so that it is whole or as it was before, also when the power
 /// goes: a phone may be out of battery at any moment. One that is there but
 /// could not be read is left alone.
@@ -802,12 +818,10 @@ pub struct Session {
     pub volume: Option<f32>,
 }
 
+/// What was playing, or nothing where that cannot be read. Then nothing is
+/// saved over the file, and a damaged one is set aside.
 pub fn load_session() -> Session {
-    let Ok(dir) = config_dir() else { return Session::default() };
-    std::fs::read_to_string(dir.join("session.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    load_or_begin("session.json")
 }
 
 pub fn save_session(session: &Session) -> Result<()> {
@@ -913,14 +927,13 @@ pub fn save_collections(collections: &Collections) -> Result<()> {
     put(&path, &serde_json::to_string_pretty(collections)?)
 }
 
-/// What was played on this computer. A file that is missing or cannot be
-/// read gives an empty record.
-pub fn load_history() -> crate::history::History {
-    let read = config_dir().ok().and_then(|dir| std::fs::read_to_string(dir.join("history.json")).ok());
-    read.map(|text| crate::history::History::parse(&text)).unwrap_or_default()
+/// What was played on this computer, or an empty record where that cannot be
+/// read. Then nothing is saved over the file, and a damaged one is set aside.
+pub fn load_history() -> History {
+    load_or_begin("history.json")
 }
 
-pub fn save_history(history: &crate::history::History) -> Result<()> {
+pub fn save_history(history: &History) -> Result<()> {
     let path = config_dir()?.join("history.json");
     put(&path, &serde_json::to_string(history)?)
 }
@@ -1183,19 +1196,27 @@ mod tests {
     #[test]
     fn nothing_is_saved_over_a_file_that_could_not_be_read() {
         in_a_folder("unread", |dir| {
-            let files = ["settings.json", "collections.json", "sources.json"].map(|name| dir.join(name));
+            let files = ["settings.json", "collections.json", "sources.json", "session.json", "history.json"]
+                .map(|name| dir.join(name));
             // A folder in its place cannot be read, no more than a file on a failing disk.
             for file in &files {
                 std::fs::create_dir(file).unwrap();
             }
             assert_eq!(load_settings(), Settings::default());
             assert!(load_collections().is_err() && load_sources().is_err());
+            assert!(load_session().queue.is_empty() && load_history().played.is_empty());
             // It is well again, but what is saved now does not come out of it.
             for file in &files {
                 std::fs::remove_dir(file).unwrap();
                 std::fs::write(file, "mine").unwrap();
             }
-            let saved = [save_settings(&Settings::default()), save_collections(&Collections::default()), save_sources(&[])];
+            let saved = [
+                save_settings(&Settings::default()),
+                save_collections(&Collections::default()),
+                save_sources(&[]),
+                save_session(&Session::default()),
+                save_history(&History::default()),
+            ];
             for (file, saved) in files.iter().zip(saved) {
                 let err = format!("{:#}", saved.expect_err("it is not saved over"));
                 assert!(err.contains(&*file.to_string_lossy()), "{err}");
@@ -1235,6 +1256,33 @@ mod tests {
             for _ in 0..2 {
                 save_collections(&Collections::default()).unwrap();
             }
+        });
+    }
+
+    #[test]
+    fn a_damaged_queue_or_play_record_is_kept() {
+        in_a_folder("damaged-records", |dir| {
+            for name in ["session.json", "history.json"] {
+                let file = dir.join(name);
+                for (nth, damaged) in ["", "{", "[1, 2]", r#"{"played": "yes", "queue": "no"}"#].into_iter().enumerate() {
+                    std::fs::write(&file, damaged).unwrap();
+                    let empty = match name {
+                        "session.json" => load_session().elapsed == 0,
+                        _ => load_history().played.is_empty(),
+                    };
+                    assert!(empty, "{name}: {damaged:?}");
+                    let ending = if nth == 0 { String::new() } else { format!("-{}", nth + 1) };
+                    let kept = dir.join(format!("{name}.broken{ending}"));
+                    assert_eq!(std::fs::read_to_string(kept).unwrap(), damaged, "{name}");
+                    // A new one can be saved in its place, and is read again.
+                    let mut history = History::default();
+                    history.record(&key("a"), 100);
+                    save_history(&history).unwrap();
+                    save_session(&Session { elapsed: 7, ..Session::default() }).unwrap();
+                    assert_eq!((load_history(), load_session().elapsed), (history, 7));
+                }
+            }
+            assert_eq!(names(dir).len(), 2 + 2 * 4);
         });
     }
 

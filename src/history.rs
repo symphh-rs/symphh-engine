@@ -34,12 +34,6 @@ impl History {
             None => self.played.push(Played { track: track.clone(), count: 1, last: now }),
         }
     }
-
-    /// The record as it was written to disk, or an empty one if that cannot
-    /// be read: it is not worth refusing to start for.
-    pub fn parse(text: &str) -> Self {
-        serde_json::from_str(text).unwrap_or_default()
-    }
 }
 
 #[cfg(test)]
@@ -71,14 +65,8 @@ mod tests {
         history.played[0].count = 3;
         history.played[0].last = 200;
         // What is written is read back the same.
-        assert_eq!(History::parse(&serde_json::to_string(&history).unwrap()), history);
-    }
-
-    #[test]
-    fn a_record_that_cannot_be_read_is_empty() {
-        for damaged in ["", "{", "[1, 2]", r#"{"played": "yes"}"#, r#"{"played": [{"track": 1}]}"#] {
-            assert_eq!(History::parse(damaged), History::default(), "{damaged:?}");
-        }
-        assert_eq!(History::parse("{}"), History::default());
+        let written = serde_json::to_string(&history).unwrap();
+        assert_eq!(serde_json::from_str::<History>(&written).unwrap(), history);
+        assert_eq!(serde_json::from_str::<History>("{}").unwrap(), History::default());
     }
 }
