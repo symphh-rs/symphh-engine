@@ -3,11 +3,11 @@
 //! Sound goes decoder (on a thread of its own while the song is still
 //! arriving, see `ahead`) → `Dsp` (levelling, equaliser, bass and treble) →
 //! `Resample` (to the output's rate) → `Fit` (to the output's channels; stereo
-//! width, mono, crossfeed, balance) → `Stretch` (another speed at the same pitch) →
-//! `Limit` (nothing over full volume) → `Leap` (a soft jump within the song) →
-//! `Faded` (the deck's fade, and its dip) → `Tap` (copy for the visualiser) →
-//! `Faded` (the volume) → `Late` (silence while the song before goes down) →
-//! one of the decks → the output device.
+//! width, mono, crossfeed, balance) → `Stretch` (another speed at the same
+//! pitch) → `Limit` (nothing over full volume) → `Leap` (a soft jump within
+//! the song) → `Faded` (the deck's fade, and its dip) → `Tap` (copy for the
+//! visualiser) → `Faded` (the volume) → `Late` (silence while the song before
+//! goes down) → one of the decks → the output device.
 //! rodio is so handed sound it has nothing to convert, but for a speed that
 //! moves the pitch: that one is rodio's own.
 //! Several decks let one track fade out while the next fades in. The device
@@ -3061,7 +3061,9 @@ mod tests {
                     let (copy, told) = copied(rate, tone_at(rate, hz, 2).collect());
                     assert_eq!((copy.len(), told), (RECENT, rates[0]), "at {rate} Hz");
                     let mut analyzer = crate::visualizer::Analyzer::new(48);
-                    (0..240).for_each(|_| drop(analyzer.step(&copy, told, 1. / 60.).len()));
+                    for _ in 0..240 {
+                        analyzer.step(&copy, told, 1. / 60.);
+                    }
                     let levels = analyzer.levels();
                     let bar = (0..48).max_by(|&a, &b| levels[a].total_cmp(&levels[b])).unwrap();
                     (bar, levels[bar])

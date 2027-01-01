@@ -1332,9 +1332,16 @@ mod tests {
     #[test]
     fn a_file_that_could_not_be_read_is_told_of_once() {
         in_a_folder("told", |dir| {
+            let load_all = || {
+                // The apps read the settings more than once as they start.
+                load_settings();
+                load_settings();
+                load_session();
+                load_history();
+            };
             // None there yet, and all well: nothing to tell.
             for _ in 0..2 {
-                (load_settings(), load_session(), load_history());
+                load_all();
                 assert_eq!(told(dir), []);
                 save_settings(&Settings::default()).unwrap();
                 save_session(&Session::default()).unwrap();
@@ -1345,20 +1352,19 @@ mod tests {
             for name in all {
                 std::fs::write(dir.join(name), "{\"odd").unwrap();
             }
-            // The apps read the settings more than once as they start.
-            (load_settings(), load_settings(), load_session(), load_history());
+            load_all();
             assert_eq!(told(dir), all.map(|name| (name.to_string(), false, kept(name))));
             assert_eq!(told(dir), [], "it has been told");
             // Some of the settings are in use, and the file is still there.
             std::fs::write(dir.join("settings.json"), PARTLY_ODD).unwrap();
-            (load_settings(), load_settings());
+            load_all();
             assert_eq!(told(dir), [("settings.json".into(), true, Some("settings.json.broken-2".into()))]);
             // The disk would not give them: they are where they were, and it says why.
             for name in all {
                 let _ = std::fs::remove_file(dir.join(name));
                 std::fs::create_dir(dir.join(name)).unwrap();
             }
-            (load_settings(), load_session(), load_history());
+            load_all();
             let unread: Vec<Unread> = unread_files().into_iter().filter(|unread| unread.path.starts_with(dir)).collect();
             assert_eq!(unread.len(), 3);
             for (unread, name) in unread.into_iter().zip(all) {

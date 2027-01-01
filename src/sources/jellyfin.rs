@@ -547,9 +547,12 @@ mod tests {
         }
     }
 
+    /// A song's own gain and its album's.
+    type Gains = (Option<f32>, Option<f32>);
+
     /// The gains of the songs in `songs`, from a server that answers with
     /// `albums` when it is asked for those, and what it was asked for.
-    fn gains_of(songs: &str, albums: String) -> (Vec<(Option<f32>, Option<f32>)>, Vec<String>) {
+    fn gains_of(songs: &str, albums: String) -> (Vec<Gains>, Vec<String>) {
         let songs = StandIn::json(&format!(r#"{{"Items":[{songs}]}}"#));
         let server = StandIn::answering(move |request| {
             if request.contains("IncludeItemTypes=MusicAlbum") { albums.clone() } else { songs.clone() }
