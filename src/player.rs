@@ -421,6 +421,7 @@ struct Ends {
     filters: Arc<Mutex<Ended>>,
     converter: Arc<Mutex<Left>>,
     feed: Arc<Mutex<Feed>>,
+    limiter: Arc<Held>,
 }
 
 /// Applies levelling, the equaliser, the bass and the treble to a source.
@@ -1804,6 +1805,7 @@ impl Player {
             filters: to_leave(Ended::with_room(audio.sound.channels().get())),
             converter: to_leave(Left::default()),
             feed: to_leave(Feed::new(rate)),
+            limiter: held.clone(),
         };
         let processed = Dsp::new(audio.sound, self.shared.clone(), gain);
         let tempo = Arc::new(Tempo::new(rate, channels, self.speeds().0, self.key.get()));
@@ -1820,13 +1822,14 @@ impl Player {
         let resampled = Resample::new(processed, rate, self.shared.clone(), layout.clone())
             .joining(ended.as_ref().map(|ends| ends.converter.clone()), ends.converter);
         let channels = rodio::ChannelCount::new(channels).unwrap_or(rodio::ChannelCount::MIN);
-        let fitted = Fit::new(resampled, channels, self.shared.clone()).joining(ended.map(|ends| ends.feed), ends.feed);
+        let fitted = Fit::new(resampled, channels, self.shared.clone())
+            .joining(ended.as_ref().map(|ends| ends.feed.clone()), ends.feed);
         let stretched = Stretch::new(fitted, tempo, audio.wait.clone());
         let stretched = match before {
             Some(before) => stretched.joining(&before),
             None => stretched,
         };
-        let limited = Limit::new(stretched, held.clone());
+        let limited = Limit::new(stretched, held.clone()).joining(ended.map(|ends| ends.limiter));
         let Deck { fade, dip, volume, .. } = &self.decks[deck];
         let ebbing = Ebb::new(limited, jump.clone(), fade.clone());
         let leaping = Leap { source: ebbing, jump, joins, wait: audio.wait, silent: false, level: 1., given: 0 };
@@ -3916,6 +3919,9 @@ mod tests {
             (fed.clone(), 0.),
             (Effects { crossfeed: Crossfeed::Light, ..a_shelf() }, 3.),
             (Effects::default(), -4.),
+            // So loud that the limiter is at work where they meet.
+            (Effects { preamp: 18., ..Effects::default() }, 0.),
+            (Effects { preamp: 18., ..Effects::default() }, 2.),
         ] {
             let heard = |parts: &[&[f32]]| {
                 let system = System::default();

@@ -10,16 +10,22 @@ use std::time::Duration;
 /// Each time it acts is short, and a figure that followed it would flicker.
 /// The audio thread writes it and the interface reads it.
 #[derive(Default)]
-pub struct Held(AtomicU32);
+pub struct Held {
+    db: AtomicU32,
+    /// What the limiter was at when the song ended, for one that joins it: the
+    /// `step` and the frames `left` of its `Limit`.
+    step: AtomicU32,
+    left: AtomicU32,
+}
 
 impl Held {
     pub fn db(&self) -> f32 {
-        f32::from_bits(self.0.load(Ordering::Relaxed))
+        f32::from_bits(self.db.load(Ordering::Relaxed))
     }
 
     fn set(&self, gain: f32) {
         let db = if gain < 1. { -20. * gain.log10() } else { 0. };
-        self.0.store(db.to_bits(), Ordering::Relaxed);
+        self.db.store(db.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -63,6 +69,8 @@ pub const RELEASE: f32 = 0.2;
 pub struct Limit<S> {
     source: S,
     held: Arc<Held>,
+    /// Of the song this one joins, until the first frame.
+    joins: Option<Arc<Held>>,
     /// What `held` is worked out from.
     recent: LastSecond,
     /// The gain right now; exactly 1.0 while idle.
@@ -80,7 +88,13 @@ pub struct Limit<S> {
 impl<S: rodio::Source> Limit<S> {
     pub fn new(source: S, held: Arc<Held>) -> Self {
         held.set(1.);
-        Self { source, held, recent: LastSecond::new(), gain: 1., step: 0., left: 0, frame: Vec::new(), given: 0 }
+        Self { source, held, joins: None, recent: LastSecond::new(), gain: 1., step: 0., left: 0, frame: Vec::new(), given: 0 }
+    }
+
+    /// Go on letting go where the song before ended, if there is one: back at
+    /// 1.0 at once, the sound would jump where the two meet.
+    pub(crate) fn joining(self, before: Option<Arc<Held>>) -> Self {
+        Self { joins: before, ..self }
     }
 
     /// Back to idle, holding nothing back. `held` still tells of the sound so far.
@@ -96,6 +110,8 @@ impl<S: rodio::Source> Limit<S> {
             match self.source.next() {
                 Some(sample) => self.frame.push(sample),
                 None if self.frame.is_empty() => {
+                    self.held.step.store(self.step.to_bits(), Ordering::Relaxed);
+                    self.held.left.store(self.left, Ordering::Relaxed);
                     self.reset();
                     return false;
                 }
@@ -105,6 +121,10 @@ impl<S: rodio::Source> Limit<S> {
         // Zero, but for a seek that came in the middle of a frame.
         self.given %= channels as usize;
 
+        if let Some(before) = self.joins.take() {
+            self.step = f32::from_bits(before.step.load(Ordering::Relaxed));
+            self.left = before.left.load(Ordering::Relaxed);
+        }
         if self.left > 0 {
             self.left -= 1;
             self.gain = 1. - self.step * self.left as f32;
@@ -168,6 +188,7 @@ impl<S: rodio::Source> rodio::Source for Limit<S> {
         // rodio may seek in the middle of a frame. What is left of it goes, but
         // `given` stays, so that the next sample is for the channel whose turn it is.
         self.frame.clear();
+        self.joins = None;
         self.reset();
         Ok(())
     }
