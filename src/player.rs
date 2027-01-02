@@ -377,12 +377,32 @@ impl Filters {
     }
 }
 
-/// What a song's filters were at when it ended, and the layout they were for.
-/// A song that joins it goes on from there: a filter that starts anew in the
-/// middle of a sound clicks.
+/// What a song's `Dsp` was at when it ended, and the layout that was for. A
+/// song that joins it goes on from there, also with a change that is under way:
+/// a filter that starts anew in the middle of a sound clicks.
 struct Ended {
     layout: (u16, u32),
+    seen: u64,
+    effects: Effects,
+    level: Glide,
     filters: Filters,
+    before: Filters,
+    crossing: u32,
+}
+
+impl Ended {
+    /// Nothing yet, with room for all there can be.
+    fn with_room(channels: u16) -> Self {
+        Self {
+            layout: (0, 0),
+            seen: u64::MAX,
+            effects: Effects::with_room(),
+            level: Glide::at(1.),
+            filters: Filters::with_room(channels),
+            before: Filters::with_room(channels),
+            crossing: 0,
+        }
+    }
 }
 
 /// What is left of a song for one that joins it, by each stage. The stretcher has its own
@@ -450,19 +470,35 @@ impl<S: rodio::Source> Dsp<S> {
         }
     }
 
-    /// Go on with the filters of the song before this one, when it has one.
+    /// Go on from where the song before this one was, when it has one.
     fn go_on(&mut self, layout: (u16, u32)) {
         let Some(before) = self.joins.take() else { return };
         // Nobody else has it by now: that song is over.
         if let Ok(ended) = before.try_lock() && ended.layout == layout {
+            self.layout = layout;
+            self.seen = ended.seen;
+            self.effects.copy(&ended.effects);
             self.filters.copy(&ended.filters);
+            self.before.copy(&ended.before);
+            self.crossing = ended.crossing;
+            // The gain is this song's own, and as far on its way as that one's.
+            self.asked = (self.gain.db(), self.effects.preamp);
+            let goal = db(self.asked.0) * db(self.asked.1);
+            let share = if ended.level.left > 0 { ended.level.now / ended.level.goal } else { 1. };
+            self.level = Glide { now: goal * share, goal, left: ended.level.left };
+            self.begun = true;
         }
     }
 
     fn leave(&self) {
-        if let Some(leaves) = &self.leaves && let Ok(mut ended) = leaves.try_lock() {
+        if self.begun && let Some(leaves) = &self.leaves && let Ok(mut ended) = leaves.try_lock() {
             ended.layout = self.layout;
+            ended.seen = self.seen;
+            ended.effects.copy(&self.effects);
+            ended.level = self.level;
             ended.filters.copy(&self.filters);
+            ended.before.copy(&self.before);
+            ended.crossing = self.crossing;
         }
     }
 
@@ -1644,7 +1680,7 @@ impl Player {
         self.waits.borrow_mut().extend(audio.wait.clone().map(|wait| (self.started.get(), wait)));
         let (rate, channels) = self.layout;
         let ends = Ends {
-            filters: Arc::new(Mutex::new(Ended { layout: (0, 0), filters: Filters::with_room(audio.sound.channels().get()) })),
+            filters: Arc::new(Mutex::new(Ended::with_room(audio.sound.channels().get()))),
             converter: Arc::default(),
             feed: Arc::new(Mutex::new(Feed::new(rate))),
         };
@@ -2818,6 +2854,49 @@ mod tests {
             let song: Vec<f32> = tone_at(rate, 50., channels).collect();
             let rest = out.len() / 2;
             assert!(bits(&out[rest..]) == bits(&song[rest..]), "{channels} channels at {rate} Hz");
+        }
+    }
+
+    /// A song in two halves that join, with changes so many frames before the
+    /// second begins: it goes on with them as the whole song does.
+    #[test]
+    fn a_change_of_the_effects_goes_on_in_a_song_that_joins() {
+        let quiet = |effects| Effects { preamp: -9., ..effects };
+        let changes = [
+            (ten_bands(false, 9.), vec![(1_000, ten_bands(true, 9.))]),
+            (ten_bands(true, 9.), vec![(700, quiet(a_shelf()))]),
+            (a_shelf(), vec![(1_200, tone_set(6., -6.)), (400, quiet(ten_bands(true, -12.)))]),
+            (a_shelf(), vec![(1, ten_bands(true, 9.))]),
+            // Nobody has seen it when the first half is over.
+            (a_shelf(), vec![(0, quiet(tone_set(-6., 6.)))]),
+        ];
+        for (rate, channels) in LAYOUTS {
+            for (nth, (begins, changes)) in changes.iter().enumerate() {
+                let heard = |parts: &[usize]| {
+                    let shared: Arc<Shared> = Arc::default();
+                    shared.set(begins);
+                    let mut song = tone_at(rate, 50., channels);
+                    let mut before = None;
+                    let mut dsps: Vec<_> = (parts.iter())
+                        .map(|frames| {
+                            let leaves = Arc::new(Mutex::new(Ended::with_room(channels)));
+                            let part = audio(rate, channels, song.by_ref().take(frames * channels as usize).collect());
+                            let joins = before.replace(leaves.clone());
+                            Dsp { joins, leaves: Some(leaves), ..Dsp::new(part.samples(), shared.clone(), gain(-3.)) }
+                        })
+                        .collect();
+                    let mut sounds = dsps.iter_mut().flatten();
+                    let mut out = Vec::new();
+                    for (frames, effects) in changes {
+                        out.extend(sounds.by_ref().take((10_000 - frames) * channels as usize - out.len()));
+                        shared.set(effects);
+                    }
+                    out.extend(sounds);
+                    out
+                };
+                let (joined, unbroken) = (heard(&[10_000, 12_000]), heard(&[22_000]));
+                assert!(bits(&joined) == bits(&unbroken), "change {nth}, {channels} channels at {rate} Hz");
+            }
         }
     }
 
