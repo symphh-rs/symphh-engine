@@ -4,8 +4,9 @@
 //! arriving, see `ahead`) → `Dsp` (levelling, equaliser, bass and treble) →
 //! `Resample` (to the output's rate) → `Fit` (to the output's channels; stereo
 //! width, mono, crossfeed, balance) → `Stretch` (another speed at the same
-//! pitch, another key) → `Limit` (nothing over full volume) → `Leap` (a soft jump within
-//! the song) → `Faded` (the deck's fade, and its dip) → `Tap` (copy for the
+//! pitch, another key) → `Limit` (nothing over full volume) → `Ebb` (no click
+//! where a song is over as it goes down) → `Leap` (a soft jump within the
+//! song) → `Faded` (the deck's fade, and its dip) → `Tap` (copy for the
 //! visualiser) → `Faded` (the volume) → `Late` (silence while the song before
 //! goes down) → one of the decks → the output device.
 //! rodio is so handed sound it has nothing to convert, but for a speed that
@@ -691,13 +692,21 @@ struct Jump {
     seconds: AtomicU32,
     /// It could not be gone to.
     failed: AtomicBool,
+    /// The level the song ended at, as bits: below 1.0 when that was on the
+    /// way up. The one that joins it comes up from there.
+    ended: AtomicU32,
 }
 
 impl Jump {
     const NOWHERE: u64 = u64::MAX;
 
     fn new() -> Self {
-        Self { to: AtomicU64::new(Self::NOWHERE), seconds: AtomicU32::new(0), failed: AtomicBool::new(false) }
+        Self {
+            to: AtomicU64::new(Self::NOWHERE),
+            seconds: AtomicU32::new(0),
+            failed: AtomicBool::new(false),
+            ended: AtomicU32::new(1f32.to_bits()),
+        }
     }
 
     fn set(&self, to: Duration, seconds: f32) {
@@ -723,12 +732,96 @@ impl Jump {
     }
 }
 
+/// How long a song that is over takes to silence, in seconds.
+const EBB: f32 = 0.005;
+
+/// Has a song that is over while it goes down, for a jump or for another song,
+/// go on to silence from its last frame. Its wave need not be at zero there, as
+/// the very end of it is made with the beginning of the song that was to join it.
+struct Ebb<S> {
+    source: S,
+    jump: Arc<Jump>,
+    fade: Arc<Fade>,
+    /// The song's last frame, and how much of the current one has been given.
+    last: Vec<f32>,
+    given: usize,
+    /// The song is over, and the level of what is given since.
+    over: bool,
+    level: f32,
+}
+
+impl<S: rodio::Source> Ebb<S> {
+    fn new(source: S, jump: Arc<Jump>, fade: Arc<Fade>) -> Self {
+        let last = vec![0.; source.channels().get() as usize];
+        Self { source, jump, fade, last, given: 0, over: false, level: 1. }
+    }
+
+    /// Go one frame on after the song's end. False once there is no need to.
+    fn step(&mut self) -> bool {
+        self.level = (self.level - 1. / (EBB * self.source.sample_rate().get() as f32)).max(0.);
+        let fades = self.fade.target() == 0. && self.fade.level() > 0.;
+        // A jump is waited for in silence, as the song goes on with it.
+        self.jump.to().is_some() || fades && self.level > 0.
+    }
+}
+
+impl<S: rodio::Source> Iterator for Ebb<S> {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let at = self.given;
+        if !self.over {
+            if let Some(sample) = self.source.next() {
+                self.last[at] = sample;
+                self.given = (at + 1) % self.last.len();
+                return Some(sample);
+            }
+            self.over = true;
+        }
+        if at == 0 && !self.step() {
+            return None;
+        }
+        self.given = (at + 1) % self.last.len();
+        Some(self.last[at] * self.level)
+    }
+}
+
+impl<S: rodio::Source> rodio::Source for Ebb<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        match self.over {
+            true => Some(self.last.len() - self.given),
+            false => self.source.current_span_len(),
+        }
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.source.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.source.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.source.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.source.try_seek(pos)?;
+        // `given` stays: what comes next is for the channel whose turn it is.
+        (self.over, self.level) = (false, 1.);
+        Ok(())
+    }
+}
+
 /// Carries out soft jumps: the sound goes down, on from the place asked for
 /// and up again, without anyone waiting for it. Its level is its own, so that
 /// a pause, a skip or a fade in the meantime goes on as it would.
 struct Leap<S> {
     source: S,
     jump: Arc<Jump>,
+    /// Of the song this one joins, until the first frame.
+    joins: Option<Arc<Jump>>,
     /// Tells whether silence was given in place of the song since the jump.
     wait: Option<Arc<Wait>>,
     /// Nothing was to be heard in the last frame.
@@ -774,6 +867,9 @@ impl<S: rodio::Source> Iterator for Leap<S> {
     fn next(&mut self) -> Option<Self::Item> {
         // Asked first: with a frame's last sample the source may already tell of the next.
         let channels = self.source.channels().get();
+        if let Some(before) = self.joins.take() {
+            self.level = f32::from_bits(before.ended.load(Ordering::Relaxed));
+        }
         if self.given == 0 {
             self.step();
         }
@@ -783,6 +879,9 @@ impl<S: rodio::Source> Iterator for Leap<S> {
             self.level = 0.;
             self.step();
             sample = self.source.next();
+        }
+        if sample.is_none() {
+            self.jump.ended.store(self.level.to_bits(), Ordering::Relaxed);
         }
         // What a stretcher or a filter makes of silence can be a little more than none.
         self.silent = sample.is_some_and(|sample| sample.abs() < 1e-5) && (self.silent || self.given == 0);
@@ -810,6 +909,7 @@ impl<S: rodio::Source> rodio::Source for Leap<S> {
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         // `given` stays: what comes next is for the channel whose turn it is.
+        self.joins = None;
         self.source.try_seek(pos)
     }
 }
@@ -1714,7 +1814,9 @@ impl Player {
         let processed = Dsp { joins: ended.as_ref().map(|ends| ends.filters.clone()), leaves: Some(ends.filters), ..processed };
         tempos.push((self.started.get(), tempo.clone()));
         let jump = Arc::new(Jump::new());
-        self.jumps.borrow_mut().push((self.started.get(), jump.clone()));
+        let mut jumps = self.jumps.borrow_mut();
+        let joins = jumps.last().filter(|_| before.is_some()).map(|(_, jump)| jump.clone());
+        jumps.push((self.started.get(), jump.clone()));
         let resampled = Resample::new(processed, rate, self.shared.clone(), layout.clone())
             .joining(ended.as_ref().map(|ends| ends.converter.clone()), ends.converter);
         let channels = rodio::ChannelCount::new(channels).unwrap_or(rodio::ChannelCount::MIN);
@@ -1726,7 +1828,8 @@ impl Player {
         };
         let limited = Limit::new(stretched, held.clone());
         let Deck { fade, dip, volume, .. } = &self.decks[deck];
-        let leaping = Leap { source: limited, jump, wait: audio.wait, silent: false, level: 1., given: 0 };
+        let ebbing = Ebb::new(limited, jump.clone(), fade.clone());
+        let leaping = Leap { source: ebbing, jump, joins, wait: audio.wait, silent: false, level: 1., given: 0 };
         let faded = Faded { ends: true, ..Faded::new(leaping, fade.clone()) };
         let copied = Tap {
             source: Faded::new(faded, dip.clone()),
@@ -5103,7 +5206,59 @@ mod tests {
         let out = system.hear(9_600);
         assert!(out.iter().all(|x| *x >= 0.) && out.ends_with(&[0.15, 0.15]), "{:?}", out.last());
         assert_eq!(player.loaded(), 2, "the next one is still to come");
-        assert_at(&player, 2.18, 0.01);
+        assert_at(&player, 2.2 - JUMP_DOWN, 0.01);
+    }
+
+    /// It hands the last of its sound to the one lined up behind it, which
+    /// does not begin then. That is more of it in another key.
+    #[test]
+    fn a_song_that_is_over_on_its_way_down_does_not_click() {
+        for (rate, key) in [(48_000, 0.), (44_100, 0.), (44_100, 3.)] {
+            // The wave is at its highest where the two meet.
+            let wave = |i: usize| 0.2 * (std::f32::consts::TAU * 50. * i as f32 / rate as f32).cos();
+            let song = || audio(rate, 2, (0..rate as usize * 3 / 10).flat_map(|i| [wave(i); 2]).collect());
+            let other = || Audio::of(Box::new(tone_at(48_000, 50., 2)));
+            for what in ["a jump", "a skip", "a blend", "a stop"] {
+                for before in [24, 480, 4_200] {
+                    let system = System::default();
+                    let player = system.player();
+                    player.set_cuts(0.2, 0.2);
+                    player.set_key(key);
+                    player.play(song(), 0., 0.);
+                    player.queue(song(), 0.);
+                    // Past the song's own beginning.
+                    system.hear(4_800);
+                    let mut out = system.hear(14_400 - 4_800 - before);
+                    match what {
+                        "a jump" => player.seek(Duration::from_millis(105)).unwrap(),
+                        "a skip" => player.play(other(), 0., 0.),
+                        "a blend" => player.play(other(), 0., 0.3),
+                        _ => player.stop_softly(),
+                    }
+                    out.extend(system.hear(9_600));
+                    // Two songs are heard at once in a blend.
+                    let step = out.iter().zip(&out[2..]).fold(0f32, |most, (a, b)| most.max((b - a).abs()));
+                    assert!(step < 0.005, "{what} {before} frames before its end, {key} at {rate} Hz: a step of {step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_soft_jump_to_just_before_the_end_does_not_click_where_the_next_song_begins() {
+        // The wave is at its highest where the two meet.
+        let wave = |i: usize| 0.2 * (std::f32::consts::TAU * 50. * i as f32 / 48_000.).cos();
+        let song = || audio(48_000, 2, (0..48_000).flat_map(|i| [wave(i); 2]).collect());
+        for before in [3, 10, 50, 120] {
+            let (system, player) = half_a_second_in((0., 0.2), song());
+            player.queue(song(), 0.);
+            player.seek(Duration::from_millis(1_000 - before)).unwrap();
+            let out = system.hear(14_400);
+            assert_eq!(player.loaded(), 1, "the next song plays");
+            let step = out.iter().zip(&out[2..]).fold(0f32, |most, (a, b)| most.max((b - a).abs()));
+            assert!(step < 0.005, "{before} ms before the end: a step of {step}");
+            assert!(out[9_600 * 2..].iter().any(|sample| *sample > 0.199), "and is at its full level");
+        }
     }
 
     #[test]
