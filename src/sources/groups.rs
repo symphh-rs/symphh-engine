@@ -1021,7 +1021,10 @@ mod tests {
         let line = Line::with(Client::stand_in(&format!("http://{gone}")), "src".into()).unwrap();
         assert!(matches!(next(&line), News::Lost));
         line.tell(Ask::Pause);
-        assert!(matches!(next(&line), News::Refused { ask: Ask::Pause, why: Refusal::Failed(_) }));
+        // The line is tried again meanwhile. On Windows that is over first, as
+        // it takes its time to say that nobody is there.
+        let said = std::iter::repeat_with(|| next(&line)).find(|news| !matches!(news, News::Lost));
+        assert!(matches!(said, Some(News::Refused { ask: Ask::Pause, why: Refusal::Failed(_) })));
     }
 
     #[test]
