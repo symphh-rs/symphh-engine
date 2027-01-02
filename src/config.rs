@@ -67,6 +67,33 @@ impl SourceConfig {
         }
     }
 
+    /// What to call it among all there are: what kind it is, or what tells it
+    /// from the others of its kind.
+    pub fn name_among(&self, all: &[SourceConfig]) -> String {
+        let kind = std::mem::discriminant(&self.kind);
+        let others = || all.iter().filter(|other| other.id != self.id && std::mem::discriminant(&other.kind) == kind);
+        if others().next().is_none() {
+            return self.label().into();
+        }
+        match &self.kind {
+            SourceKind::Local { path } => match path.file_name() {
+                Some(name) if !others().any(|other| other.folder() == Some(name)) => name.to_string_lossy().into_owned(),
+                _ => path.display().to_string(),
+            },
+            SourceKind::Subsonic { username, .. } | SourceKind::Jellyfin { username, .. } => match self.host() {
+                Some(host) if !others().any(|other| other.host().as_ref() == Some(&host)) => host,
+                _ => username.clone(),
+            },
+        }
+    }
+
+    fn folder(&self) -> Option<&std::ffi::OsStr> {
+        match &self.kind {
+            SourceKind::Local { path } => path.file_name(),
+            SourceKind::Subsonic { .. } | SourceKind::Jellyfin { .. } => None,
+        }
+    }
+
     pub fn location(&self) -> String {
         match &self.kind {
             SourceKind::Local { path } => path.display().to_string(),
@@ -343,6 +370,14 @@ impl Playback {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
+    /// Show the songs of every source that is switched on together. Off: of
+    /// one source at a time. Ask `shows` and `may_play`.
+    #[serde(deserialize_with = "or_default")]
+    pub several_sources: bool,
+    /// The one picked to be shown, by its id, while it is one at a time. It may
+    /// have been removed since. Read it with `one_source`.
+    #[serde(deserialize_with = "or_default")]
+    pub shown_source: Option<String>,
     pub playback: Playback,
     /// Tint the app from the playing album's cover.
     pub cover_color: bool,
@@ -368,7 +403,7 @@ pub struct Settings {
     pub song_cache_mb: u32,
     /// What a song from a server is fetched as: its own file, or a smaller
     /// copy the server makes. Read it with `conversion`.
-    #[serde(deserialize_with = "streaming_format")]
+    #[serde(deserialize_with = "or_default")]
     pub streaming_format: StreamingFormat,
     /// The bitrate of such a copy in kbps: one of `STREAMING_BITRATES`.
     #[serde(deserialize_with = "streaming_bitrate")]
@@ -456,9 +491,13 @@ pub enum StreamingFormat {
 /// The bitrates a converted copy can be asked for at, in kbps.
 pub const STREAMING_BITRATES: [u32; 8] = [64, 96, 128, 160, 192, 224, 256, 320];
 
-/// A streaming format this version does not know is Original, and never an
-/// error that costs the other settings.
-fn streaming_format<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<StreamingFormat, D::Error> {
+/// What someone wrote by hand, or the default for what makes no sense, and
+/// never an error that costs the other settings.
+fn or_default<'de, T, D>(from: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
     Ok(serde_json::from_value(serde_json::Value::deserialize(from)?).unwrap_or_default())
 }
 
@@ -483,6 +522,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::System,
+            several_sources: false,
+            shown_source: None,
             playback: Playback::default(),
             cover_color: true,
             palette: 0x6750A4,
@@ -535,6 +576,40 @@ impl Settings {
             StreamingFormat::Mp3 => Codec::Mp3,
         };
         Some(crate::sources::Conversion { codec, kbps: self.streaming_bitrate })
+    }
+
+    /// The source that is shown, while it is one at a time: the one picked, or
+    /// else the first that is switched on. `None` when several are shown.
+    pub fn one_source<'a>(&self, sources: &'a [SourceConfig]) -> Option<&'a SourceConfig> {
+        if self.several_sources {
+            return None;
+        }
+        let picked = sources.iter().find(|source| self.shown_source.as_ref() == Some(&source.id));
+        picked.or_else(|| sources.iter().find(|source| source.enabled)).or(sources.first())
+    }
+
+    /// Whether a source's songs are in the library, in search and everywhere
+    /// else one looks.
+    pub fn shows(&self, sources: &[SourceConfig], id: &str) -> bool {
+        match self.several_sources {
+            true => sources.iter().any(|source| source.id == id && source.enabled),
+            false => self.one_source(sources).is_some_and(|source| source.id == id),
+        }
+    }
+
+    /// Whether a source's songs may be in the queue. With one shown at a time,
+    /// the music goes on while one looks at another.
+    pub fn may_play(&self, sources: &[SourceConfig], id: &str) -> bool {
+        sources.iter().any(|source| source.id == id && (source.enabled || !self.several_sources))
+    }
+
+    /// Whether to show one of the user's own playlists: not where all of its
+    /// songs are of other sources. One with nothing in it, or only songs of
+    /// sources that are gone, is shown everywhere, or it could not be found.
+    pub fn shows_list(&self, sources: &[SourceConfig], songs: &[crate::library::TrackKey]) -> bool {
+        self.several_sources
+            || songs.iter().any(|song| self.shows(sources, &song.source_id))
+            || !songs.iter().any(|song| sources.iter().any(|source| source.id == song.source_id))
     }
 
     /// Put the visualiser's cover and lyrics back where they start out. The
@@ -823,6 +898,106 @@ mod tests {
     /// A track of a made-up source.
     fn key(id: &str) -> crate::library::TrackKey {
         crate::library::TrackKey { source_id: "s".into(), locator: crate::library::Locator::Subsonic(id.into()) }
+    }
+
+    fn source(id: &str, kind: &str, on: bool) -> SourceConfig {
+        let kind = match kind.split_once('@') {
+            Some((username, url)) => SourceKind::Subsonic { url: url.into(), username: username.into() },
+            None if kind == "jellyfin" => {
+                SourceKind::Jellyfin { url: "https://j.example".into(), username: "sam".into(), user_id: "1".into() }
+            }
+            None => SourceKind::Local { path: kind.into() },
+        };
+        SourceConfig { enabled: on, ..SourceConfig::new(id.into(), kind) }
+    }
+
+    fn shown(settings: &Settings, sources: &[SourceConfig]) -> String {
+        sources.iter().filter(|source| settings.shows(sources, &source.id)).map(|source| source.id.as_str()).collect()
+    }
+
+    #[test]
+    fn one_source_is_shown_at_a_time_unless_several_are_wanted() {
+        let sources = [source("a", "/a", false), source("b", "/b", true), source("c", "/c", true)];
+        let mut settings = Settings::default();
+        assert!(!settings.several_sources, "one at a time is how it starts out");
+        assert_eq!(shown(&settings, &sources), "b", "until one is picked, the first that is switched on");
+        settings.shown_source = Some("c".into());
+        assert_eq!(shown(&settings, &sources), "c");
+        settings.shown_source = Some("a".into());
+        assert_eq!(shown(&settings, &sources), "a", "the switches are for when several are shown");
+        settings.shown_source = Some("gone".into());
+        assert_eq!(shown(&settings, &sources), "b", "the one picked was removed");
+        assert_eq!(shown(&settings, &[source("a", "/a", false)]), "a", "there is always one");
+        assert_eq!(shown(&settings, &[]), "");
+        assert!(!settings.shows(&sources, "gone"));
+
+        settings.several_sources = true;
+        assert_eq!(shown(&settings, &sources), "bc");
+        assert_eq!(settings.one_source(&sources), None);
+    }
+
+    #[test]
+    fn what_is_not_shown_may_still_play() {
+        let sources = [source("a", "/a", false), source("b", "/b", true), source("c", "/c", true)];
+        let plays = |settings: &Settings| -> String {
+            ["a", "b", "c", "gone"].into_iter().filter(|id| settings.may_play(&sources, id)).collect()
+        };
+        let mut settings = Settings::default();
+        assert_eq!(plays(&settings), "abc", "looking at another source does not stop the music");
+        settings.several_sources = true;
+        assert_eq!(plays(&settings), "bc", "one that is switched off is out of everything");
+    }
+
+    #[test]
+    fn a_playlist_shows_where_its_songs_are() {
+        let sources = [source("a", "/a", true), source("b", "/b", true)];
+        let of = |ids: &str| -> Vec<crate::library::TrackKey> {
+            ids.chars().map(|id| crate::library::TrackKey { source_id: id.into(), ..key("1") }).collect()
+        };
+        let mut settings = Settings { shown_source: Some("a".into()), ..Default::default() };
+        assert!(settings.shows_list(&sources, &of("a")));
+        assert!(settings.shows_list(&sources, &of("bab")), "some of it is here");
+        assert!(!settings.shows_list(&sources, &of("bb")));
+        assert!(settings.shows_list(&sources, &of("")), "a new one is to be filled");
+        assert!(settings.shows_list(&sources, &of("x")), "or nobody could find and delete it");
+        assert!(!settings.shows_list(&sources, &of("xb")));
+        settings.several_sources = true;
+        assert!(settings.shows_list(&sources, &of("bb")));
+    }
+
+    #[test]
+    fn sources_are_named_by_what_tells_them_apart() {
+        let names = |sources: &[SourceConfig]| -> Vec<String> { sources.iter().map(|one| one.name_among(sources)).collect() };
+        assert_eq!(
+            names(&[source("1", "/music", true), source("2", "sam@https://n.example", true), source("3", "jellyfin", true)]),
+            ["Local", "Subsonic", "Jellyfin"],
+        );
+        assert_eq!(
+            names(&[source("1", "/home/music", true), source("2", "/mnt/more", true), source("3", "jellyfin", true)]),
+            ["music", "more", "Jellyfin"],
+        );
+        assert_eq!(
+            names(&[
+                source("1", "sam@https://n.example", true),
+                source("2", "noor@https://n.example/", true),
+                source("3", "sam@http://other:4533", true),
+            ]),
+            ["sam", "noor", "other:4533"],
+            "two accounts on one server",
+        );
+        assert_eq!(names(&[source("1", "/a/music", true), source("2", "/b/music", true)]), ["/a/music", "/b/music"]);
+    }
+
+    #[test]
+    fn odd_choices_of_a_source_never_cost_the_other_settings() {
+        for odd in ["7", "{}", "null", "[\"a\"]"] {
+            let json = format!("{{\"wavy_seek\": false, \"several_sources\": {odd}, \"shown_source\": {odd}}}");
+            let settings: Settings = serde_json::from_str(&json).unwrap_or_else(|err| panic!("{odd}: {err}"));
+            assert_eq!((settings.wavy_seek, settings.several_sources, settings.shown_source), (false, false, None), "{odd}");
+        }
+        let chosen = Settings { several_sources: true, shown_source: Some("b".into()), ..Default::default() };
+        let json = serde_json::to_string(&chosen).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), chosen);
     }
 
     #[test]
