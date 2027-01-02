@@ -999,7 +999,8 @@ impl Together {
             return Step::Leave;
         }
         let (Some(entry), Some(mark), false) = (self.entry().cloned(), self.mark, self.over) else {
-            return if here.sound == Sound::Nothing { Step::Keep } else { Step::Rest };
+            // On the way in it is one's own song that sounds.
+            return if here.sound == Sound::Nothing || !self.is_settled() { Step::Keep } else { Step::Rest };
         };
         let on = here.entry.as_ref() == Some(&entry.id);
         if self.rests || self.hushed.is_some() {
@@ -1647,6 +1648,29 @@ mod tests {
         assert!(trial.it.asks().contains(&Ask::Join("g".into())));
         trial.hear(2.1, News::Joined(group(State::Paused, &["me"])));
         assert!(!trial.it.asks().iter().any(|ask| matches!(ask, Ask::Share { .. })));
+    }
+
+    #[test]
+    fn ones_own_song_goes_on_until_one_is_in() {
+        let offer = Offer { songs: vec!["a".into()], at: 0, place: s(12.), strange: 0, over: 0 };
+        for way in [Way::Join("g".into()), Way::Start { name: "me's group".into(), offer }] {
+            let mut trial = Trial::new(way);
+            trial.here.sound = Sound::Playing;
+            assert_eq!(trial.run(0., 0.5), [], "the line is being opened");
+            trial.hear(0.5, News::Connected);
+            assert_eq!(trial.run(0.5, 1.), [], "the server has yet to answer");
+            trial.hear(1., News::Joined(group(State::Playing, &["sam", "me"])));
+            assert_eq!(trial.run(1., 1.5), [], "and to say what is on");
+            trial.hear(1.5, News::Queue(Shared { place: s(5.), ..queue(Reason::New, 1.5, &["a1"], 0) }));
+            assert!(trial.it.is_settled());
+            assert!(matches!(trial.go(1.5), Step::Load(_)));
+        }
+        // In one where nothing is on, one's own is over all the same.
+        let mut trial = Trial::new(Way::Join("g".into()));
+        trial.here.sound = Sound::Playing;
+        trial.hear(0., News::Connected);
+        trial.hear(0., News::Joined(group(State::Idle, &["sam", "me"])));
+        assert_eq!(trial.go(0.), Step::Rest);
     }
 
     #[test]
