@@ -168,7 +168,7 @@ impl Tempo {
             place: AtomicU64::new(0),
             ready: Mutex::new(None),
             made: AtomicBool::new(false),
-            left: Arc::default(),
+            left: crate::player::to_leave(Left::default()),
         };
         tempo.set(speed, key);
         tempo

@@ -180,6 +180,14 @@ impl Shared {
     }
 }
 
+/// What a song leaves to the next, for the audio thread to fetch. It is locked
+/// once here, as a Mac and an iPhone ask for room in memory the first time.
+pub(crate) fn to_leave<T>(nothing: T) -> Arc<Mutex<T>> {
+    let left = Arc::new(Mutex::new(nothing));
+    drop(left.lock());
+    left
+}
+
 /// A level of a deck's (0.0..=1.0): where it is, where it is heading, and how
 /// many seconds a full swing takes. Stored as bits so the audio thread, which
 /// moves it on, never waits.
@@ -1693,9 +1701,9 @@ impl Player {
         self.waits.borrow_mut().extend(audio.wait.clone().map(|wait| (self.started.get(), wait)));
         let (rate, channels) = self.layout;
         let ends = Ends {
-            filters: Arc::new(Mutex::new(Ended::with_room(audio.sound.channels().get()))),
-            converter: Arc::default(),
-            feed: Arc::new(Mutex::new(Feed::new(rate))),
+            filters: to_leave(Ended::with_room(audio.sound.channels().get())),
+            converter: to_leave(Left::default()),
+            feed: to_leave(Feed::new(rate)),
         };
         let processed = Dsp::new(audio.sound, self.shared.clone(), gain);
         let tempo = Arc::new(Tempo::new(rate, channels, self.speeds().0, self.key.get()));

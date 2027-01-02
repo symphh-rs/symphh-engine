@@ -1358,6 +1358,10 @@ mod tests {
     /// Lyrics and reports go by the same list, and each needs it in its way.
     #[test]
     fn a_server_is_asked_once_for_what_lyrics_and_reports_go_by() {
+        // Windows knows no time before it was started, which may be just now.
+        if Instant::now().checked_sub(ASK_AGAIN).is_none() {
+            return;
+        }
         // What it says it has, `None` being no answer. It knows no other call.
         let has = std::sync::Arc::new(Mutex::new(Some("formPost")));
         let now = has.clone();
