@@ -878,6 +878,9 @@ const RECENT: usize = 8192;
 /// them would be too short a time to tell one low note from another.
 const RECENT_RATE: u32 = 48_000;
 
+/// What refuses a seek that was for the song before.
+const NEXT: &str = "the next song";
+
 /// Passes audio through untouched while copying it (mixed to mono, and thinned
 /// out at a high rate) into `Recent`.
 struct Tap<S> {
@@ -885,6 +888,8 @@ struct Tap<S> {
     recent: Arc<Mutex<Recent>>,
     /// This source's number; later sources have higher ones.
     id: u64,
+    /// The number of the song the last seek is for, 0 for any.
+    sought: Arc<AtomicU64>,
     /// This source's own, put into `Recent` when it becomes the owner.
     layout: Arc<Layout>,
     held: Arc<Held>,
@@ -960,6 +965,11 @@ impl<S: rodio::Source> rodio::Source for Tap<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        // rodio has the song that plays by then take it. This one may have begun
+        // since, and is not to jump.
+        if ![0, self.id].contains(&self.sought.load(Ordering::Relaxed)) {
+            return Err(rodio::source::SeekError::NotSupported { underlying_source: NEXT });
+        }
         // `frame` stays: what comes next is for the channel whose turn it is.
         self.source.try_seek(pos)
     }
@@ -1516,6 +1526,8 @@ pub struct Player {
     tempos: RefCell<Vec<(u64, Arc<Tempo>)>>,
     /// Where each song is to jump, by its number.
     jumps: RefCell<Vec<(u64, Arc<Jump>)>>,
+    /// The number of the song the last seek is for.
+    sought: Arc<AtomicU64>,
     /// What the song that was made ready last leaves for one that joins it.
     ends: RefCell<Option<Ends>>,
     /// Whether all was stopped since the last song was put on.
@@ -1649,6 +1661,7 @@ impl Player {
             waits: RefCell::default(),
             tempos: RefCell::default(),
             jumps: RefCell::default(),
+            sought: Arc::default(),
             ends: RefCell::default(),
             stopped: Cell::new(false),
             cuts: Cell::new((0., 0.)),
@@ -1711,6 +1724,7 @@ impl Player {
             source: Faded::new(faded, dip.clone()),
             recent: self.recent.clone(),
             id: self.started.get(),
+            sought: self.sought.clone(),
             layout,
             held,
             frame: (0., 0),
@@ -2039,7 +2053,8 @@ impl Player {
     /// it is.
     ///
     /// Any other is waited for, for some milliseconds and as long as a disk
-    /// takes. It is an error if the output is lost, or has read nothing for two
+    /// takes. It is an error if the song ends first; the next one does not jump
+    /// there. It is one as well if the output is lost, or has read nothing for two
     /// seconds. The song is then at its new place once there is an output again.
     pub fn seek(&self, to: Duration) -> Result<()> {
         if self.finished() {
@@ -2065,6 +2080,7 @@ impl Player {
     /// for by a thread of its own. That ends with the next seek, or when the
     /// output reads on.
     fn seek_deck(&self, to: Duration) -> Result<()> {
+        self.sought.store(self.song(), Ordering::Relaxed);
         let (player, (tell, told)) = (self.deck().player.clone(), channel());
         std::thread::Builder::new().name("seek".into()).spawn(move || {
             let _ = tell.send(player.try_seek(to));
@@ -2072,6 +2088,9 @@ impl Player {
         let since = Instant::now();
         loop {
             match told.recv_timeout(Duration::from_millis(10)) {
+                Ok(Err(rodio::source::SeekError::NotSupported { underlying_source: NEXT })) => {
+                    return Err(anyhow!("The song is over"));
+                }
                 Ok(sought) => return sought.map_err(|e| anyhow!("Can't seek in this track: {e}")),
                 Err(RecvTimeoutError::Disconnected) => return Err(anyhow!("Can't seek in this track")),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -3991,6 +4010,7 @@ mod tests {
             source,
             recent: recent.clone(),
             id: 1,
+            sought: Arc::default(),
             layout: Arc::default(),
             held: Arc::default(),
             frame: (0., 0),
@@ -4227,6 +4247,33 @@ mod tests {
         player.play(hum(440., 1), 0., 0.);
         system.hear(480);
         assert!(player.position() <= Duration::from_millis(11), "{:?}", player.position());
+    }
+
+    /// Nor does the song behind it jump there.
+    #[test]
+    fn a_seek_as_a_song_ends_leaves_the_next_one_alone() {
+        let system = System::default();
+        let player = system.player();
+        player.play(audio(48_000, 2, vec![0.2; 2 * 4_900]), 0., 0.);
+        player.queue(hum(440., 1), 0.);
+        system.hear(4_850);
+        let sought = std::thread::spawn(move || {
+            let result = player.seek(Duration::from_millis(500));
+            (player, result)
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        system.hear(530);
+        let (player, result) = sought.join().unwrap();
+        assert!(player.position() <= Duration::from_millis(11), "{:?}", player.position());
+        assert_eq!(result.unwrap_err().to_string(), "The song is over");
+        // One that is for it is carried out.
+        let sought = std::thread::spawn(move || {
+            player.seek(Duration::from_millis(500)).unwrap();
+            player
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        system.hear(480);
+        assert!(sought.join().unwrap().position() >= Duration::from_millis(500));
     }
 
     #[test]
